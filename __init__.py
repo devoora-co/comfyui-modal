@@ -40,6 +40,15 @@ from model_placeholders import (
     strip_placeholder_prefixes,
     sync_placeholders,
 )
+from comfyui_versions import (
+    fetch_available_tags,
+    normalize_version,
+    pick_recommended,
+    read_local_version,
+    read_pinned,
+    resolve_commit,
+    set_pinned_version,
+)
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
@@ -245,6 +254,31 @@ def _maybe_auto_deploy():
     print(f"[comfyui-modal] Version changed ({deployed_version} → {current_version}), starting background deploy...")
     t = threading.Thread(target=_run_deploy_background, daemon=True)
     t.start()
+
+_comfy_tags_cache = {"at": 0.0, "tags": None, "error": ""}
+
+async def _get_comfy_tags(force: bool = False):
+    """Published ComfyUI versions from GitHub tags, cached for 10 minutes."""
+    if (
+        not force
+        and _comfy_tags_cache["tags"] is not None
+        and time.time() - _comfy_tags_cache["at"] < 600
+    ):
+        return _comfy_tags_cache["tags"], _comfy_tags_cache["error"]
+
+    def _fetch():
+        try:
+            return fetch_available_tags(), ""
+        except Exception as e:
+            return None, str(e)
+
+    tags, error = await asyncio.to_thread(_fetch)
+    if tags is not None:
+        _comfy_tags_cache.update({"at": time.time(), "tags": tags, "error": ""})
+        return tags, ""
+    if _comfy_tags_cache["tags"] is not None:
+        return _comfy_tags_cache["tags"], error
+    return [], error
 
 try:
     from server import PromptServer
@@ -789,7 +823,13 @@ async def _execute_job(item: tuple, item_id: int):
 
     _send(sid, "comfymodal.status", {"message": "", "prompt_id": prompt_id})
 
-    output_dir = os.path.join(_COMFYUI_ROOT, "output")
+    # Desktop installs serve type=output from a redirected directory (ComfyUI-Shared\output),
+    # so the hardcoded <root>/output would make previews 404. Ask ComfyUI where output lives.
+    try:
+        import folder_paths as _fp
+        output_dir = _fp.get_output_directory()
+    except Exception:
+        output_dir = os.path.join(_COMFYUI_ROOT, "output")
     os.makedirs(output_dir, exist_ok=True)
 
     for img in result.get("images", []):
@@ -1003,6 +1043,85 @@ if _server:
         t = threading.Thread(target=_run_deploy_background, daemon=True)
         t.start()
         return web.json_response({"status": "started"})
+
+    @_server.routes.get("/comfymodal/comfyui/versions")
+    async def modal_comfyui_versions(request: web.Request) -> web.Response:
+        force = request.rel_url.query.get("force") == "1"
+        tags, error = await _get_comfy_tags(force=force)
+        available = [t["version"] for t in tags]
+        local_version = read_local_version(_COMFYUI_ROOT)
+        pinned = read_pinned(_COMFYAPP_PATH)
+        recommended, reason = pick_recommended(local_version, available)
+        return web.json_response({
+            "status": "ok",
+            "local_version": local_version,
+            "modal_version": pinned.get("version"),
+            "modal_commit": pinned.get("commit"),
+            "latest_version": available[0] if available else None,
+            "recommended_version": recommended,
+            "recommended_reason": reason,
+            "available_versions": available,
+            "deploy_state": _deploy_status.get("state", "idle"),
+            "error": error or None,
+        })
+
+    @_server.routes.post("/comfymodal/comfyui/version")
+    async def modal_set_comfyui_version(request: web.Request) -> web.Response:
+        if _deploy_status.get("state") == "deploying":
+            return web.json_response(
+                {"status": "error", "message": "A deploy is already in progress"},
+                status=409,
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"status": "error", "message": "JSON body with a version is required"},
+                status=400,
+            )
+        raw = str(body.get("version", "")).strip()
+        tags, error = await _get_comfy_tags()
+        if not tags:
+            detail = f": {error}" if error else ""
+            return web.json_response(
+                {"status": "error", "message": f"Could not fetch available versions from GitHub{detail}"},
+                status=503,
+            )
+        if raw.lower() == "latest":
+            entry = tags[0]
+            version = entry["version"]
+        else:
+            try:
+                version = normalize_version(raw)
+            except ValueError as e:
+                return web.json_response({"status": "error", "message": str(e)}, status=400)
+            entry = next((t for t in tags if t["version"] == version), None)
+            if entry is None:
+                return web.json_response(
+                    {"status": "error", "message": f"Version v{version} is not an available ComfyUI tag"},
+                    status=400,
+                )
+        try:
+            commit = await asyncio.to_thread(resolve_commit, entry)
+        except Exception as e:
+            return web.json_response(
+                {"status": "error", "message": f"Could not resolve commit for v{version}: {e}"},
+                status=500,
+            )
+        if read_pinned(_COMFYAPP_PATH).get("commit") == commit:
+            return web.json_response({"status": "ok", "already": True, "version": version, "commit": commit})
+        try:
+            app_version = await asyncio.to_thread(set_pinned_version, _COMFYAPP_PATH, version, commit)
+        except Exception as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=500)
+        t = threading.Thread(target=_run_deploy_background, daemon=True)
+        t.start()
+        return web.json_response({
+            "status": "deploying",
+            "version": version,
+            "commit": commit,
+            "app_version": app_version,
+        })
 
     @_server.routes.get("/comfymodal/config")
     async def modal_get_config(request: web.Request) -> web.Response:

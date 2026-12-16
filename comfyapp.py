@@ -20,7 +20,12 @@ if _NODE_DIR not in sys.path:
 # Bump this version whenever comfyapp.py (or a module it ships, like
 # workflow_inputs.py) changes. The custom node compares this against the last
 # deployed version and re-runs `modal deploy` only when the version changes.
-COMFYAPP_VERSION = "2.1.0"
+COMFYAPP_VERSION = "2.1.1"
+
+# ComfyUI core installed in the Modal image. The settings UI ("ComfyUI Version")
+# rewrites these two lines, bumps COMFYAPP_VERSION, and redeploys.
+COMFYUI_PINNED_VERSION = "0.48.2"
+COMFYUI_PINNED_COMMIT = "d17e3b67206f516a278a7b4b22bd312cdb0ec2ca"
 
 APP_NAME = "comfyui"
 VOLUME_NAME = "comfyui-models"
@@ -82,8 +87,11 @@ image = (
         "ffmpeg",
     )
     .pip_install("comfy-cli==1.3.7")
+    # Pre-pin torch: unpinned `pip install torch` in comfy-cli resolves to the latest wheel, which Modal's mirror 500s on; already-satisfied pins make it a no-op.
+    .pip_install("torch==2.12.0", "torchvision==0.27.0", "torchaudio==2.11.0")
+    # Pin core via COMFYUI_PINNED_COMMIT: unpinned nightly is frozen by Modal's cached image layer. PIP_INDEX_URL bypasses Modal's mirror, which 500s on some wheels.
     .run_commands(
-        "comfy --skip-prompt install --nvidia",
+        f"PIP_INDEX_URL=https://pypi.org/simple PYTHONIOENCODING=utf-8 PYTHONUTF8=1 comfy --skip-prompt install --nvidia --version nightly --commit {COMFYUI_PINNED_COMMIT}",
         gpu="a10g",
     )
     .add_local_python_source("workflow_inputs")

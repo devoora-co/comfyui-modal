@@ -55,6 +55,7 @@ let modelsCollapsibleRef = null;
 let statusBannerEl = null;
 let statusBannerTextEl = null;
 let _deployPollTimer = null;
+let _onDeployReady = null;
 let _deployState = "idle";
 let _hasChanges = false;
 let _deployWarning = "";
@@ -250,6 +251,9 @@ async function pollDeployStatus() {
       _hasChanges = false;
       _deployWarning = data.warning ? data.message : "";
       updateStatusBanner();
+      if (_onDeployReady) { const cb = _onDeployReady; _onDeployReady = null; cb(true); }
+    } else if (data.state === "error") {
+      if (_onDeployReady) { const cb = _onDeployReady; _onDeployReady = null; cb(false); }
     }
   } catch {}
 }
@@ -1465,6 +1469,183 @@ function buildPanel() {
   };
   hfInput.addEventListener("keydown", (e) => { if (e.key === "Enter") hfSaveBtn.click(); });
 
+  // -- ComfyUI Version (Modal) --
+  const comfyVersionSection = document.createElement("div");
+  comfyVersionSection.style.cssText = "margin-top: 14px;";
+
+  const comfyVersionTitle = document.createElement("div");
+  comfyVersionTitle.style.cssText = "font-weight:600; font-size:12px; margin-bottom:4px;";
+  comfyVersionTitle.textContent = "\u2601 ComfyUI Version (Modal)";
+  comfyVersionSection.appendChild(comfyVersionTitle);
+
+  const comfyVersionInfo = document.createElement("div");
+  comfyVersionInfo.style.cssText = "font-size:12px; color:#aaa; line-height:1.6; margin-bottom:8px; padding: 8px; background: #2a2a2a; border-radius: 4px;";
+  comfyVersionInfo.textContent = "Loading versions...";
+  comfyVersionSection.appendChild(comfyVersionInfo);
+
+  const comfyVersionRow = document.createElement("div");
+  comfyVersionRow.style.cssText = "display:flex; gap:6px;";
+
+  const comfyVersionSelect = document.createElement("select");
+  comfyVersionSelect.style.cssText = inputStyle() + "flex:1; margin:0;";
+  comfyVersionSelect.disabled = true;
+  comfyVersionRow.appendChild(comfyVersionSelect);
+
+  const comfyVersionRefreshBtn = document.createElement("button");
+  comfyVersionRefreshBtn.textContent = "\u21BA";
+  comfyVersionRefreshBtn.title = "Refresh version list from GitHub";
+  comfyVersionRefreshBtn.style.cssText = btnStyle() + "flex:0 0 auto; width:auto;";
+  comfyVersionRow.appendChild(comfyVersionRefreshBtn);
+  comfyVersionSection.appendChild(comfyVersionRow);
+
+  const comfyVersionBtnRow = document.createElement("div");
+  comfyVersionBtnRow.style.cssText = "display:flex; gap:6px; margin-top:6px;";
+
+  const updateLatestBtn = document.createElement("button");
+  updateLatestBtn.textContent = "Update to Latest";
+  updateLatestBtn.title = "Install the newest ComfyUI version on Modal and redeploy";
+  updateLatestBtn.style.cssText = btnStyle("primary") + "flex:1;";
+  updateLatestBtn.disabled = true;
+  comfyVersionBtnRow.appendChild(updateLatestBtn);
+
+  const installVersionBtn = document.createElement("button");
+  installVersionBtn.textContent = "Install Selected";
+  installVersionBtn.title = "Install the selected ComfyUI version on Modal and redeploy";
+  installVersionBtn.style.cssText = btnStyle() + "flex:1;";
+  installVersionBtn.disabled = true;
+  comfyVersionBtnRow.appendChild(installVersionBtn);
+  comfyVersionSection.appendChild(comfyVersionBtnRow);
+
+  const comfyVersionStatus = document.createElement("div");
+  comfyVersionStatus.style.cssText = "font-size:11px; color:#888; min-height:14px; margin-top:6px; line-height:1.4;";
+  comfyVersionStatus.textContent = "Installing a version rebuilds the Modal image and redeploys (a few minutes).";
+  comfyVersionSection.appendChild(comfyVersionStatus);
+
+  settingsContent.appendChild(comfyVersionSection);
+
+  let _comfyVersionState = { modal: null, latest: null, recommended: null };
+
+  function updateComfyVersionButtons(deploying = false) {
+    const { modal, latest } = _comfyVersionState;
+    const selected = comfyVersionSelect.value || null;
+    updateLatestBtn.disabled = deploying || !latest || modal === latest;
+    updateLatestBtn.textContent = latest ? `Update to Latest (v${latest})` : "Update to Latest";
+    installVersionBtn.disabled = deploying || !selected || selected === modal;
+    installVersionBtn.textContent = selected ? `Install v${selected}` : "Install Selected";
+  }
+
+  function renderComfyVersions(data) {
+    _comfyVersionState = {
+      modal: data.modal_version || null,
+      latest: data.latest_version || null,
+      recommended: data.recommended_version || null,
+    };
+    const deploying = data.deploy_state === "deploying" || _deployState === "deploying";
+    const fmt = (v) => (v ? "v" + v : "unknown");
+    comfyVersionInfo.textContent = "";
+    const addLine = (label, text) => {
+      const line = document.createElement("div");
+      const strong = document.createElement("strong");
+      strong.textContent = label;
+      line.appendChild(strong);
+      line.appendChild(document.createTextNode(text));
+      comfyVersionInfo.appendChild(line);
+    };
+    addLine("Local ComfyUI: ", fmt(data.local_version));
+    addLine("Modal: ", fmt(data.modal_version) + (data.modal_version && data.local_version
+      ? (data.modal_version === data.local_version ? "  \u2713 matches local" : "  (differs from local)") : ""));
+    if (data.latest_version) addLine("Latest available: ", "v" + data.latest_version);
+    if (data.recommended_version) {
+      addLine("Recommended: ", "v" + data.recommended_version + (data.recommended_reason ? " \u2014 " + data.recommended_reason : ""));
+    }
+    if (data.error) {
+      const err = document.createElement("div");
+      err.style.color = "#e05050";
+      err.textContent = "Could not load versions from GitHub: " + data.error;
+      comfyVersionInfo.appendChild(err);
+    }
+    comfyVersionSelect.innerHTML = "";
+    const available = data.available_versions || [];
+    for (const v of available) {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = "v" + v
+        + (v === data.modal_version ? " (installed)" : "")
+        + (v === data.latest_version ? " (latest)" : "")
+        + (v === data.recommended_version ? " (recommended)" : "");
+      comfyVersionSelect.appendChild(o);
+    }
+    if (!available.length) {
+      const o = document.createElement("option");
+      o.textContent = "No versions available";
+      comfyVersionSelect.appendChild(o);
+    }
+    comfyVersionSelect.disabled = !available.length || deploying;
+    comfyVersionSelect.value = data.recommended_version || data.latest_version || data.modal_version || "";
+    updateComfyVersionButtons(deploying);
+    settingsCollapsible.refreshHeight();
+  }
+
+  async function loadComfyVersions(force = false) {
+    comfyVersionInfo.textContent = "Loading versions...";
+    try {
+      const resp = await api.fetchApi(`${MODAL_PREFIX}/comfyui/versions${force ? "?force=1" : ""}`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      renderComfyVersions(await resp.json());
+    } catch (e) {
+      comfyVersionInfo.textContent = "Error: " + e.message;
+      settingsCollapsible.refreshHeight();
+    }
+  }
+
+  async function installComfyVersion(version) {
+    if (!version) return;
+    updateLatestBtn.disabled = true;
+    installVersionBtn.disabled = true;
+    comfyVersionSelect.disabled = true;
+    comfyVersionStatus.style.color = "#f5a623";
+    comfyVersionStatus.textContent = `Installing ComfyUI v${version} on Modal... image rebuild takes a few minutes.`;
+    _onDeployReady = (ok) => {
+      loadComfyVersions(false);
+      if (ok) {
+        comfyVersionStatus.style.color = "#7ed321";
+        comfyVersionStatus.textContent = `Done - Modal now runs ComfyUI v${version}.`;
+      } else {
+        comfyVersionStatus.style.color = "#e05050";
+        comfyVersionStatus.textContent = "Deploy failed - see the deploy log at the top.";
+        updateComfyVersionButtons(false);
+      }
+    };
+    try {
+      const resp = await api.fetchApi(`${MODAL_PREFIX}/comfyui/version`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.status === "error") throw new Error(data.message || `HTTP ${resp.status}`);
+      if (data.already) {
+        _onDeployReady = null;
+        comfyVersionStatus.style.color = "#7ed321";
+        comfyVersionStatus.textContent = `Modal already runs ComfyUI v${version}.`;
+        updateComfyVersionButtons(false);
+        return;
+      }
+      showToast(`Installing ComfyUI v${version}...`, "success");
+      startDeployPoll();
+    } catch (e) {
+      _onDeployReady = null;
+      comfyVersionStatus.style.color = "#e05050";
+      comfyVersionStatus.textContent = "Error: " + e.message;
+      updateComfyVersionButtons(false);
+    }
+  }
+
+  updateLatestBtn.onclick = () => installComfyVersion(_comfyVersionState.latest);
+  installVersionBtn.onclick = () => installComfyVersion(comfyVersionSelect.value);
+  comfyVersionRefreshBtn.onclick = () => loadComfyVersions(true);
+  comfyVersionSelect.addEventListener("change", () => updateComfyVersionButtons(_deployState === "deploying"));
+
   // -- Change API Key --
   const keyDivider = document.createElement("div");
   keyDivider.style.cssText = "border-top: 1px solid #3a3a3a; margin: 10px 0;";
@@ -1503,7 +1684,7 @@ function buildPanel() {
   };
 
   // === Modal sections toggle ===
-  const modalSectionElements = [gpuSection, syncCollapsible.wrapper, modelsCollapsible.wrapper, addSection];
+  const modalSectionElements = [gpuSection, syncCollapsible.wrapper, modelsCollapsible.wrapper, addSection, comfyVersionSection];
 
   function updateModalSections(enabled) {
     for (const el of modalSectionElements) {
@@ -1532,6 +1713,7 @@ function buildPanel() {
   startDeployPoll();
   loadModels();
   loadSyncStatus();
+  loadComfyVersions(false);
 
   return panel;
 }

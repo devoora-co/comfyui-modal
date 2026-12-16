@@ -8,12 +8,16 @@ and bumps COMFYAPP_VERSION so the existing deploy flow rebuilds the image.
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 GITHUB_REPO = "https://api.github.com/repos/Comfy-Org/ComfyUI"
 GITHUB_TAGS_URL = f"{GITHUB_REPO}/tags?per_page=100"
+_MAX_TAG_PAGES = 20
 
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -77,16 +81,18 @@ def fetch_json(url: str, timeout: float = 15):
 
 
 def parse_tags(data) -> list[dict]:
-    """GitHub tags API payload -> [{version, commit, commit_type}], newest first."""
+    """GitHub tags API payload -> [{version, tag, commit}], newest first."""
     entries = []
     for item in data or []:
-        match = _TAG_RE.match(str(item.get("name", "")))
+        tag = str(item.get("name", ""))
+        match = _TAG_RE.match(tag)
         if not match:
             continue
         commit = item.get("commit") or {}
         entries.append(
             {
                 "version": ".".join(match.groups()),
+                "tag": tag,
                 "commit": commit.get("sha", ""),
                 "commit_type": commit.get("type", "commit"),
             }
@@ -96,22 +102,58 @@ def parse_tags(data) -> list[dict]:
 
 
 def fetch_available_tags(fetch=fetch_json) -> list[dict]:
-    return parse_tags(fetch(GITHUB_TAGS_URL))
+    """All published semver tags, following GitHub pagination."""
+    entries: list[dict] = []
+    seen: set[str] = set()
+    for page in range(1, _MAX_TAG_PAGES + 1):
+        data = fetch(f"{GITHUB_TAGS_URL}&page={page}")
+        if not isinstance(data, list) or not data:
+            break
+        for entry in parse_tags(data):
+            if entry["version"] not in seen:
+                seen.add(entry["version"])
+                entries.append(entry)
+        if len(data) < 100:
+            break
+    entries.sort(key=lambda e: _version_key(e["version"]), reverse=True)
+    return entries
 
 
-def resolve_commit(entry: dict, fetch=fetch_json) -> str:
-    """Commit SHA for a tag entry, following annotated tags if needed."""
-    sha = entry.get("commit", "")
-    obj_type = entry.get("commit_type", "commit")
-    for _ in range(3):
+def _follow_tag_objects(sha: str, obj_type: str, fetch) -> str:
+    for _ in range(5):
         if obj_type != "tag":
             break
         data = fetch(f"{GITHUB_REPO}/git/tags/{sha}")
         obj = data.get("object") or {}
         sha, obj_type = obj.get("sha", ""), obj.get("type", "commit")
     if not _COMMIT_RE.match(sha or ""):
-        raise ValueError(f"Could not resolve a commit for v{entry.get('version')}")
+        raise ValueError("Could not resolve a commit")
     return sha
+
+
+def resolve_commit(entry: dict, fetch=fetch_json) -> str:
+    """Commit SHA for a tag entry, following annotated tags if needed.
+
+    The GitHub /tags response has no commit type field, so resolve the tag ref
+    directly when possible; that catches annotated tags instead of returning
+    their tag-object SHA as if it were a commit.
+    """
+    tag = entry.get("tag")
+    if tag:
+        ref = fetch(f"{GITHUB_REPO}/git/ref/tags/{urllib.parse.quote(str(tag), safe='')}")
+        obj = ref.get("object") or {}
+        sha, obj_type = obj.get("sha", ""), obj.get("type", "commit")
+        try:
+            return _follow_tag_objects(sha, obj_type, fetch)
+        except ValueError as e:
+            raise ValueError(f"Could not resolve a commit for v{entry.get('version')}") from e
+
+    sha = entry.get("commit", "")
+    obj_type = entry.get("commit_type", "commit")
+    try:
+        return _follow_tag_objects(sha, obj_type, fetch)
+    except ValueError as e:
+        raise ValueError(f"Could not resolve a commit for v{entry.get('version')}") from e
 
 
 def pick_recommended(local_version: str | None, available: list[str]) -> tuple[str | None, str]:
@@ -139,7 +181,8 @@ def set_pinned_version(comfyapp_path, version: str, commit: str) -> str:
     if not _COMMIT_RE.match(str(commit or "")):
         raise ValueError(f"Invalid commit: {commit!r}")
     path = Path(comfyapp_path)
-    text = path.read_text(encoding="utf-8")
+    # Work on raw text so CRLF checkouts keep their line endings.
+    text = path.read_bytes().decode("utf-8")
 
     text, n_version = _PINNED_VERSION_RE.subn(
         f'COMFYUI_PINNED_VERSION = "{version}"', text, count=1
@@ -155,5 +198,16 @@ def set_pinned_version(comfyapp_path, version: str, commit: str) -> str:
     if n_version != 1 or n_commit != 1 or n_app != 1:
         raise ValueError("comfyapp.py pin constants not found; refusing to edit")
     new_version = re.search(r'^COMFYAPP_VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE).group(1)
-    path.write_text(text, encoding="utf-8")
+
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            tmp.write(text.encode("utf-8"))
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return new_version

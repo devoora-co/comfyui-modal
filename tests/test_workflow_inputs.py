@@ -41,3 +41,22 @@ def test_prepare_local_workflow_inputs_normalizes_clipspace_suffix(
         "portrait.png": base64.b64encode(b"portrait-bytes").decode("ascii"),
     }
     assert workflow["17"]["inputs"]["image"] == "clipspace/mask.png [input]"
+
+
+def test_duplicate_relative_names_from_input_and_output_are_renamed(tmp_path: Path) -> None:
+    (tmp_path / "input").mkdir()
+    (tmp_path / "output").mkdir()
+    (tmp_path / "input" / "foo.png").write_bytes(b"input")
+    (tmp_path / "output" / "foo.png").write_bytes(b"output")
+
+    workflow = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "foo.png [input]"}},
+        "2": {"class_type": "LoadImage", "inputs": {"image": "foo.png [output]"}},
+    }
+    prepared = prepare_local_workflow_inputs(workflow, tmp_path)
+
+    first = prepared.workflow["1"]["inputs"]["image"]
+    second = prepared.workflow["2"]["inputs"]["image"]
+    assert first == "foo.png"
+    assert second != first and second.endswith(".png")
+    assert len(prepared.input_images) == 2

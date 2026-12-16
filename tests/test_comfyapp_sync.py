@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import io
+import os
 import pathlib
+import sys
 import tarfile
 from types import ModuleType
 
@@ -176,6 +178,7 @@ class _API:
         return api
 
 
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need extra privileges on Windows")
 def test_ensure_custom_nodes_restarts_comfy_only_when_fingerprints_change(
     comfyapp: ModuleType,
     tmp_path: pathlib.Path,
@@ -192,7 +195,7 @@ def test_ensure_custom_nodes_restarts_comfy_only_when_fingerprints_change(
 
     # Startup links what is on the volume.
     api._link_custom_nodes()
-    assert api._loaded_nodes == {"A": "fa1", "Broken": "fb1"}
+    assert api._loaded_nodes == {"A": "fa1", "Broken": "fb1", "Shipped": "fs1"}
     assert (comfy_dir / "A").is_symlink()
     assert not (comfy_dir / "Shipped").is_symlink()
     assert api._node_install_errors == {"Broken": "boom"}
@@ -214,10 +217,9 @@ def test_ensure_custom_nodes_restarts_comfy_only_when_fingerprints_change(
     assert api._node_install_errors == {"Broken": "boom"}  # remembered, not re-run
     api.events.clear()
 
-    # An entry that can never be linked restarts ComfyUI once, not on every prompt.
+    # An entry shipped in the image is remembered and never triggers a restart.
     api._ensure_custom_nodes({"Shipped": "fs1"})
-    assert api.events == ["stop", "start", "wait"]
-    api.events.clear()
+    assert api.events == []
     api._ensure_custom_nodes({"Shipped": "fs1"})
     assert api.events == []
 
@@ -248,6 +250,7 @@ def test_ensure_models_reloads_volume_only_for_invisible_models(
             if self.fail_first:
                 self.fail_first = False
                 raise RuntimeError("there are open files preventing the operation")
+            (models / "loras" / "new.safetensors").write_bytes(b"2")
 
     monkeypatch.setattr(comfyapp, "vol", Volume(fail_first=False))
     api._ensure_models(None)
@@ -259,6 +262,7 @@ def test_ensure_models_reloads_volume_only_for_invisible_models(
     assert reloads == ["reload"] and api.events == []
 
     # When ComfyUI holds files open, it is restarted around the reload.
+    (models / "loras" / "new.safetensors").unlink()
     reloads.clear()
     monkeypatch.setattr(comfyapp, "vol", Volume(fail_first=True))
     api._ensure_models(["loras/new.safetensors"])

@@ -2,8 +2,22 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
 const MODAL_PREFIX = "/comfymodal";
+const STORAGE_KEY_ENABLED = "comfymodal_enabled";
 
 let _originalFetchApi = null;
+
+function isModalEnabled() {
+  if (typeof window._comfyModalEnabled === "boolean") return window._comfyModalEnabled;
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_ENABLED);
+    if (saved !== null) return saved === "true";
+  } catch {}
+  return true;
+}
+
+// Apply the saved Local/Cloud choice before any prompt can be sent (the
+// settings sidebar may not have been opened yet after a ComfyUI restart).
+window._comfyModalEnabled = isModalEnabled();
 
 function log(...args) {
   console.log("[comfyui-modal]", ...args);
@@ -42,8 +56,14 @@ async function offerMissingModelDownload(resp, options) {
       body: JSON.stringify({ items }),
     });
     const result = await dl.json().catch(() => ({}));
-    if (!dl.ok || result.status !== "ok") {
-      window.alert(`Model download failed: ${result.message || dl.status}`);
+    const failures = Array.isArray(result.results)
+      ? result.results.filter((r) => r && r.status === "error")
+      : [];
+    if (!dl.ok || result.status !== "ok" || failures.length > 0) {
+      const message = failures.length
+        ? failures.map((r) => r.message || "download failed").join("; ")
+        : (result.message || dl.status);
+      window.alert(`Model download failed: ${message}`);
       return resp;
     }
   } catch (e) {
@@ -64,13 +84,34 @@ app.registerExtension({
 
     _originalFetchApi = api.fetchApi.bind(api);
     api.fetchApi = async function (route, options = {}) {
+      const method = String(options.method || "GET").toUpperCase();
+      const routePath = typeof route === "string" ? route.split("?")[0] : "";
+      const jobCancel = routePath.match(/\/jobs\/([^/]+)\/cancel$/);
+      const isInterrupt = method === "POST" && (routePath === "/interrupt" || routePath === "interrupt");
+
+      if (isModalEnabled() && (jobCancel || isInterrupt)) {
+        let promptId = jobCancel ? decodeURIComponent(jobCancel[1]) : null;
+        if (!promptId && isInterrupt && options.body) {
+          try {
+            const body = typeof options.body === "string" ? JSON.parse(options.body) : options.body;
+            promptId = body?.prompt_id || null;
+          } catch {}
+        }
+        if (promptId) {
+          try {
+            await _originalFetchApi(`${MODAL_PREFIX}/cancel/${encodeURIComponent(promptId)}`, { method: "DELETE" });
+          } catch (e) {
+            log("Cancel request failed:", e);
+          }
+        }
+      }
+
       const isPromptPost =
-        options.method === "POST" &&
+        method === "POST" &&
         (route === "/prompt" || route === "prompt");
 
       if (isPromptPost) {
-        const enabled = window._comfyModalEnabled !== false;
-        if (!enabled) {
+        if (!isModalEnabled()) {
           return _originalFetchApi(route, options);
         }
         log("Intercepted /prompt POST -> routing to Modal GPU");

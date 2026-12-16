@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
+import posixpath
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +28,7 @@ def prepare_local_workflow_inputs(
 ) -> PreparedWorkflowInputs:
     prepared_workflow = copy.deepcopy(workflow)
     input_images: dict[str, str] = {}
+    input_sources: dict[str, str] = {}
     missing_files: list[str] = []
 
     for node in prepared_workflow.values():
@@ -53,10 +56,22 @@ def prepare_local_workflow_inputs(
                 continue
 
             remote_reference, local_path = resolved
+            source_key = str(local_path.resolve())
+            if remote_reference in input_images and input_sources.get(remote_reference) != source_key:
+                directory, filename = posixpath.split(remote_reference)
+                stem, ext = posixpath.splitext(filename)
+                digest = hashlib.sha1(source_key.encode("utf-8")).hexdigest()[:8]
+                candidate = posixpath.join(directory, f"{stem}_{digest}{ext}") if directory else f"{stem}_{digest}{ext}"
+                suffix = 2
+                while candidate in input_images and input_sources.get(candidate) != source_key:
+                    candidate = posixpath.join(directory, f"{stem}_{digest}_{suffix}{ext}") if directory else f"{stem}_{digest}_{suffix}{ext}"
+                    suffix += 1
+                remote_reference = candidate
             if remote_reference not in input_images:
                 input_images[remote_reference] = base64.b64encode(
                     local_path.read_bytes(),
                 ).decode("ascii")
+                input_sources[remote_reference] = source_key
             inputs[field_name] = remote_reference
 
     return PreparedWorkflowInputs(

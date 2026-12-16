@@ -178,3 +178,30 @@ def test_plan_models_trusts_values_the_local_dropdown_offers(tmp_path: pathlib.P
 
     assert plan.uploads == ()
     assert [r.value for r in plan.missing] == ["nowhere.pt"]
+
+
+def test_remote_matching_does_not_accept_wrong_subfolder() -> None:
+    keys = remote_model_keys([
+        {"folder": "loras", "path": "sdxl/detail.safetensors", "size": 1},
+    ])
+
+    assert remote_has(keys, "sdxl/detail.safetensors")
+    assert not remote_has(keys, "detail.safetensors")
+
+
+def test_missing_model_downloads_keeps_subfolder_and_rejects_unsafe_directory() -> None:
+    workflow = {
+        "1": {"class_type": "Loader", "inputs": {
+            "a": "sdxl/detail.safetensors",
+            "b": "other.safetensors",
+        }},
+    }
+    missing = iter_model_references(workflow, _always_combo)
+    urls = {
+        "detail.safetensors": {"url": "https://x/detail", "directory": "loras"},
+        "other.safetensors": {"url": "https://x/other", "directory": "../escape"},
+    }
+
+    assert missing_model_downloads(missing, urls) == [
+        {"url": "https://x/detail", "filename": "sdxl/detail.safetensors", "save_path": "loras"},
+    ]

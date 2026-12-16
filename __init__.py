@@ -8,8 +8,10 @@ import base64
 import copy
 import threading
 import subprocess
+import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 from aiohttp import web
 
 _NODE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -49,6 +51,7 @@ from comfyui_versions import (
     resolve_commit,
     set_pinned_version,
 )
+from modal_pricing import get_gpu_prices, normalize_gpu
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
@@ -66,6 +69,7 @@ def _unique_path(directory: str, filename: str) -> str:
 
 _COMFYAPP_PATH = os.path.join(_NODE_DIR, "comfyapp.py")
 _DEPLOY_STATE_FILE = os.path.join(_NODE_DIR, ".deployed_version")
+_DEPLOYED_PIN_FILE = os.path.join(_NODE_DIR, ".deployed_pin.json")
 _DEPLOY_LOG_FILE = os.path.join(_NODE_DIR, ".deploy_log")
 
 _pip_install_error = ""
@@ -84,6 +88,8 @@ def _ensure_modal():
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         print("[comfyui-modal] 'modal' installed successfully.")
     except subprocess.CalledProcessError as e:
@@ -99,17 +105,64 @@ _ensure_modal()
 
 
 _deploy_status = {"state": "idle", "message": ""}
+_deploy_lock = threading.Lock()
 
 def _get_deployed_version():
     try:
-        with open(_DEPLOY_STATE_FILE, "r") as f:
+        with open(_DEPLOY_STATE_FILE, "r", encoding="utf-8") as f:
             return f.read().strip()
     except FileNotFoundError:
         return None
 
 def _set_deployed_version(version: str):
-    with open(_DEPLOY_STATE_FILE, "w") as f:
+    with open(_DEPLOY_STATE_FILE, "w", encoding="utf-8") as f:
         f.write(version)
+
+def _get_deployed_pin() -> dict:
+    try:
+        with open(_DEPLOYED_PIN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def _set_deployed_pin(pin: dict) -> None:
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".deployed_pin.", dir=_NODE_DIR)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(pin, f, indent=2)
+        os.replace(tmp, _DEPLOYED_PIN_FILE)
+    except OSError as e:
+        print(f"[comfyui-modal] Warning: could not write deployed pin state: {e}")
+
+def _ensure_deployed_pin() -> None:
+    """Migrate older installs: no pin file but the current app version is deployed."""
+    if _get_deployed_pin():
+        return
+    pinned = read_pinned(_COMFYAPP_PATH)
+    app_version = pinned.get("app_version")
+    if not app_version or _get_deployed_version() != app_version:
+        return
+    if pinned.get("version") and pinned.get("commit"):
+        _set_deployed_pin({
+            "app_version": app_version,
+            "version": pinned.get("version"),
+            "commit": pinned.get("commit"),
+        })
+
+
+def _is_pin_deployed(commit: str) -> bool:
+    """True only when this commit was successfully deployed by the current source."""
+    pinned = read_pinned(_COMFYAPP_PATH)
+    pin = _get_deployed_pin()
+    app_version = pinned.get("app_version")
+    return bool(
+        commit
+        and pin.get("commit") == commit
+        and app_version
+        and pin.get("app_version") == app_version
+        and _get_deployed_version() == app_version
+    )
 
 def _get_comfyapp_version():
     try:
@@ -162,6 +215,18 @@ def _parse_deploy_error(output):
     return ""
 
 
+def _start_deploy() -> bool:
+    """Mark deploying and start the deploy thread atomically."""
+    global _deploy_status
+    with _deploy_lock:
+        if _deploy_status.get("state") == "deploying":
+            return False
+        _deploy_status = {"state": "deploying", "message": "Running modal deploy..."}
+        t = threading.Thread(target=_run_deploy_background, daemon=True)
+        t.start()
+        return True
+
+
 def _run_deploy_background():
     global _deploy_status
 
@@ -174,7 +239,6 @@ def _run_deploy_background():
         print(f"[comfyui-modal] {_deploy_status['message']}")
         return
 
-    _deploy_status = {"state": "deploying", "message": "Running modal deploy..."}
     print(f"[comfyui-modal] Deploying comfyapp.py (modal: {modal_cmd})")
 
     try:
@@ -198,7 +262,13 @@ def _run_deploy_background():
 
         if result.returncode == 0:
             version = _get_comfyapp_version()
+            pinned = read_pinned(_COMFYAPP_PATH)
             _set_deployed_version(version)
+            _set_deployed_pin({
+                "app_version": version,
+                "version": pinned.get("version"),
+                "commit": pinned.get("commit"),
+            })
             _deploy_status = {"state": "ready", "message": f"Deployed v{version}"}
             print(f"[comfyui-modal] Deploy succeeded (v{version})")
             if _modal_available:
@@ -246,14 +316,15 @@ def _maybe_auto_deploy():
     deployed_version = _get_deployed_version()
 
     if current_version == deployed_version:
+        _ensure_deployed_pin()
         _deploy_status["state"] = "ready"
         _deploy_status["message"] = f"Already deployed v{current_version}"
         print(f"[comfyui-modal] comfyapp.py v{current_version} already deployed — skipping deploy")
         return
 
-    print(f"[comfyui-modal] Version changed ({deployed_version} → {current_version}), starting background deploy...")
-    t = threading.Thread(target=_run_deploy_background, daemon=True)
-    t.start()
+    print(f"[comfyui-modal] Version changed ({deployed_version} -> {current_version}), starting background deploy...")
+    if not _start_deploy():
+        print("[comfyui-modal] Deploy already in progress")
 
 _comfy_tags_cache = {"at": 0.0, "tags": None, "error": ""}
 
@@ -292,6 +363,15 @@ except Exception as e:
 try:
     import modal as _modal_pkg
     from modal_client import run_prompt, get_object_info, health_check, download_model, batch_download_models, delete_model, set_gpu, get_gpu, sync_custom_nodes, get_sync_status, upload_model_to_volume, upload_model_chunk, clear_cache
+    try:
+        from modal_client import get_scaledown_window, set_scaledown_window
+    except ImportError:
+        def get_scaledown_window(): return 10
+        def set_scaledown_window(seconds): return int(seconds)
+    try:
+        from modal_client import cancel_prompt
+    except ImportError:
+        def cancel_prompt(prompt_id): return False
     _modal_available = True
     _maybe_auto_deploy()
 except ImportError:
@@ -313,7 +393,10 @@ except ImportError:
     def upload_model_to_volume(*a, **kw): raise RuntimeError("modal not installed")
     def upload_model_chunk(*a, **kw): raise RuntimeError("modal not installed")
     def set_gpu(gpu): pass
-    def get_gpu(): return "a10g"
+    def get_gpu(): return "A10"
+    def get_scaledown_window(): return 10
+    def set_scaledown_window(seconds): return int(seconds)
+    def cancel_prompt(prompt_id): return False
 
 _COMFYUI_ROOT = os.path.dirname(os.path.dirname(_NODE_DIR))
 
@@ -336,6 +419,16 @@ _MODELS_PANEL_SECTIONS = {
     "embeddings": ("embeddings",),
     "clip": ("clip",),
     "text_encoders": ("text_encoders",),
+    "model_patches": ("model_patches",),
+    "clip_vision": ("clip_vision",),
+    "style_models": ("style_models",),
+    "vae_approx": ("vae_approx",),
+    "hypernetworks": ("hypernetworks",),
+    "gligen": ("gligen",),
+    "photomaker": ("photomaker",),
+    "latent_upscale_models": ("latent_upscale_models",),
+    "audio_encoders": ("audio_encoders",),
+    "frame_interpolation": ("frame_interpolation",),
 }
 
 
@@ -358,6 +451,53 @@ def _group_models_for_panel(remote_models: list) -> dict:
         ]
         for section, folders in _MODELS_PANEL_SECTIONS.items()
     }
+
+
+def _remote_model_files(remote: dict) -> list:
+    """Normalised remote model listing (recursive when available)."""
+    if not isinstance(remote, dict):
+        return []
+    files = remote.get("model_files")
+    if isinstance(files, list):
+        result = []
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            folder = item.get("folder")
+            path = item.get("path", item.get("name"))
+            if isinstance(folder, str) and isinstance(path, str):
+                result.append({"folder": folder, "name": path, "size": item.get("size", 0)})
+        return result
+    models = remote.get("models", [])
+    return [m for m in models if isinstance(m, dict)] if isinstance(models, list) else []
+
+
+def _scan_local_models(models_root: str) -> list:
+    """Recursively scan model folders, skipping placeholders and hidden files."""
+    found = []
+    if not os.path.isdir(models_root):
+        return found
+    for folder in sorted(os.listdir(models_root)):
+        folder_path = os.path.join(models_root, folder)
+        if folder.startswith(".") or not os.path.isdir(folder_path):
+            continue
+        for current, dirnames, filenames in os.walk(folder_path):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for fname in sorted(filenames):
+                if fname.startswith(".") or fname.endswith(".part"):
+                    continue
+                fpath = os.path.join(current, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                try:
+                    size = os.path.getsize(fpath)
+                except OSError:
+                    continue
+                if size <= 0:
+                    continue
+                rel = os.path.relpath(fpath, folder_path).replace(os.sep, "/")
+                found.append({"folder": folder, "name": rel, "size": size, "path": fpath})
+    return found
 
 
 def _sync_placeholders_safe(remote_models: list, folders=None):
@@ -682,28 +822,65 @@ _HF_TOKEN_PATH = os.path.join(os.path.dirname(__file__), ".hf_token")
 
 def _read_hf_token() -> str:
     try:
-        with open(_HF_TOKEN_PATH, "r") as f:
+        with open(_HF_TOKEN_PATH, "r", encoding="utf-8") as f:
             return f.read().strip()
     except FileNotFoundError:
         return ""
 
 def _write_hf_token(token: str):
-    with open(_HF_TOKEN_PATH, "w") as f:
+    with open(_HF_TOKEN_PATH, "w", encoding="utf-8") as f:
         f.write(token.strip())
 
 def _is_modal_token_set() -> bool:
+    if os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET"):
+        return True
     try:
-        with open(_MODAL_TOML_PATH, "r") as f:
+        with open(_MODAL_TOML_PATH, "r", encoding="utf-8") as f:
             content = f.read()
-        return "token_id" in content and "token_secret" in content
-    except FileNotFoundError:
+        return bool(re.search(r'^\s*token_id\s*=', content, re.M) and re.search(r'^\s*token_secret\s*=', content, re.M))
+    except OSError:
         return False
 
+def _strip_default_profile(text: str) -> str:
+    """Keep every TOML section except an existing [default] profile."""
+    kept: list[str] = []
+    skipping = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            skipping = stripped == "[default]"
+            if skipping:
+                continue
+        if not skipping:
+            kept.append(line)
+    return "".join(kept).strip("\n")
+
 def _write_modal_toml(token_id: str, token_secret: str):
+    for value in (token_id, token_secret):
+        if not value or any(ch.isspace() or ch in '"\\' for ch in value) or any(ord(ch) < 32 for ch in value):
+            raise ValueError("Invalid token characters")
+    existing = ""
+    try:
+        with open(_MODAL_TOML_PATH, "r", encoding="utf-8") as f:
+            existing = _strip_default_profile(f.read())
+    except OSError:
+        existing = ""
     content = f'[default]\ntoken_id = "{token_id}"\ntoken_secret = "{token_secret}"\n'
-    os.makedirs(os.path.dirname(_MODAL_TOML_PATH), exist_ok=True)
-    with open(_MODAL_TOML_PATH, "w") as f:
-        f.write(content)
+    if existing:
+        content += "\n" + existing + "\n"
+    directory = os.path.dirname(_MODAL_TOML_PATH) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".modal.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, _MODAL_TOML_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 _queue: asyncio.Queue = asyncio.Queue()
@@ -717,11 +894,39 @@ def _send(sid: str, event: str, data: dict):
         _server.send_sync(event, data, sid)
 
 
+def _same_origin_ok(request: web.Request) -> bool:
+    """Lightweight CSRF guard for mutating routes; non-browser clients still work."""
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return True
+    site = headers.get("Sec-Fetch-Site")
+    if site and site not in ("same-origin", "none"):
+        return False
+    origin = headers.get("Origin")
+    if origin:
+        parsed_host = urlparse(origin).netloc
+        host = getattr(request, "host", "")
+        if parsed_host and parsed_host != host:
+            return False
+    return True
+
+
+def _forbidden() -> web.Response:
+    return web.json_response({"status": "error", "message": "Forbidden"}, status=403)
+
+
 def _pq():
     return _server.prompt_queue if _server else None
 
 
-def _register_running(item: tuple) -> int:
+def _safe_output_filename(filename: object) -> str:
+    name = str(filename or "").replace("\\", "/").split("/")[-1]
+    if name in ("", ".", ".."):
+        return "output"
+    return name
+
+
+def _register_running(item: tuple):
     pq = _pq()
     if pq is None:
         return 0
@@ -731,7 +936,8 @@ def _register_running(item: tuple) -> int:
             pq.queue.remove(item)
             heapq.heapify(pq.queue)
         except ValueError:
-            pass
+            # The user removed this prompt from the local queue before it ran.
+            return None
         key = pq.task_counter
         pq.currently_running[key] = copy.deepcopy(item)
         pq.task_counter += 1
@@ -754,12 +960,20 @@ def _finish_job(item_id: int, prompt_id: str, outputs: dict, success: bool):
 
 
 async def _process_queue():
-    while True:
-        item, item_id = await _queue.get()
-        try:
-            await _execute_job(item, item_id)
-        finally:
-            _queue.task_done()
+    global _queue_worker_started
+    try:
+        while True:
+            item, item_id = await _queue.get()
+            try:
+                await _execute_job(item, item_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"[comfyui-modal] Queue worker error: {e}")
+            finally:
+                _queue.task_done()
+    finally:
+        _queue_worker_started = False
 
 
 async def _execute_job(item: tuple, item_id: int):
@@ -767,8 +981,11 @@ async def _execute_job(item: tuple, item_id: int):
     sid = extra_data.get("client_id", "")
 
     task_key = _register_running(item)
+    if task_key is None:
+        print(f"[comfyui-modal] Prompt {prompt_id} was cancelled before running")
+        return
 
-    node_ids = list(workflow.keys())
+    node_ids = list(workflow.keys()) if isinstance(workflow, dict) else []
     _send(sid, "execution_start", {"prompt_id": prompt_id})
     _send(sid, "execution_cached", {"nodes": [], "prompt_id": prompt_id})
 
@@ -778,6 +995,24 @@ async def _execute_job(item: tuple, item_id: int):
 
     success = False
     outputs = {}
+
+    def notify(message: str) -> None:
+        _send(sid, "comfymodal.status", {"message": message, "prompt_id": prompt_id})
+
+    def send_error(error: Exception) -> None:
+        _send(sid, "comfymodal.status", {"message": "", "prompt_id": prompt_id})
+        _send(sid, "executing", {"node": None, "display_node": None, "prompt_id": prompt_id})
+        _send(sid, "execution_error", {
+            "prompt_id": prompt_id,
+            "node_id": None,
+            "node_type": None,
+            "executed": [],
+            "exception_message": str(error),
+            "exception_type": type(error).__name__,
+            "traceback": [],
+            "message": str(error),
+        })
+
     try:
         # Placeholders appear in dropdowns as modal-<name>; Modal has the real <name>.
         remote_workflow = strip_placeholder_prefixes(
@@ -791,95 +1026,98 @@ async def _execute_job(item: tuple, item_id: int):
         for missing_file in prepared_inputs.missing_files:
             print(f"[comfyui-modal] Warning: input image not found locally: {missing_file}")
 
-        def notify(message: str) -> None:
-            _send(sid, "comfymodal.status", {"message": message, "prompt_id": prompt_id})
-
         # Checked again here: the volume may have changed while the prompt was queued.
         preflight = await _run_preflight(remote_workflow)
         if preflight.rejected:
             raise RuntimeError(preflight.message)
         await _apply_preflight(preflight, notify)
         notify("Running on Modal GPU")
-        if preflight.required_nodes or preflight.required_models:
+        remote_extra = {
+            k: v for k, v in extra_data.items()
+            if k not in ("client_id", "create_time")
+        }
+        if remote_extra:
+            remote_extra["_modal_prompt_id"] = prompt_id
+        req_nodes = preflight.required_nodes
+        req_models = list(preflight.required_models)
+        if remote_extra:
             result = await run_prompt(
                 prepared_inputs.workflow,
                 prepared_inputs.input_images,
-                preflight.required_nodes,
-                list(preflight.required_models),
+                req_nodes,
+                req_models,
+                remote_extra,
+            )
+        elif req_nodes or req_models:
+            result = await run_prompt(
+                prepared_inputs.workflow,
+                prepared_inputs.input_images,
+                req_nodes,
+                req_models,
             )
         else:
             result = await run_prompt(prepared_inputs.workflow, prepared_inputs.input_images)
+
+        # Desktop installs serve type=output from a redirected directory (ComfyUI-Shared\output),
+        # so <root>/output would make previews 404. Ask ComfyUI where output lives.
+        try:
+            import folder_paths as _fp
+            output_dir = _fp.get_output_directory()
+        except Exception:
+            output_dir = os.path.join(_COMFYUI_ROOT, "output")
+        os.makedirs(output_dir, exist_ok=True)
+
+        for img in result.get("images", []):
+            img_bytes = base64.b64decode(img["data"])
+            local_path = _unique_path(output_dir, _safe_output_filename(img.get("filename")))
+            local_filename = os.path.basename(local_path)
+            with open(local_path, "wb") as f:
+                f.write(img_bytes)
+
+            node_id = img["node_id"]
+            img_entry = {"filename": local_filename, "subfolder": "", "type": "output"}
+            outputs.setdefault(node_id, {"images": []})
+            outputs[node_id].setdefault("images", []).append(img_entry)
+            _send(sid, "executed", {
+                "node": node_id,
+                "display_node": node_id,
+                "prompt_id": prompt_id,
+                "output": {"images": [img_entry]},
+            })
+
+        for vid in result.get("videos", []):
+            vid_bytes = base64.b64decode(vid["data"])
+            local_path = _unique_path(output_dir, _safe_output_filename(vid.get("filename")))
+            local_filename = os.path.basename(local_path)
+            with open(local_path, "wb") as f:
+                f.write(vid_bytes)
+
+            node_id = vid["node_id"]
+            vid_entry = {"filename": local_filename, "subfolder": "", "type": "output"}
+            outputs.setdefault(node_id, {"images": []})
+            outputs[node_id].setdefault("images", []).append(vid_entry)
+            outputs[node_id]["animated"] = (True,)
+            _send(sid, "executed", {
+                "node": node_id,
+                "display_node": node_id,
+                "prompt_id": prompt_id,
+                "output": {"images": [vid_entry], "animated": [True]},
+            })
         success = True
     except asyncio.CancelledError:
-        _send(sid, "comfymodal.status", {"message": "", "prompt_id": prompt_id})
-        _send(sid, "execution_error", {"message": "cancelled", "prompt_id": prompt_id})
+        notify("")
+        _send(sid, "execution_interrupted", {"prompt_id": prompt_id})
         _finish_job(task_key, prompt_id, outputs, success=False)
         raise
     except Exception as e:
-        _send(sid, "comfymodal.status", {"message": "", "prompt_id": prompt_id})
-        _send(sid, "execution_error", {"message": str(e), "prompt_id": prompt_id})
+        send_error(e)
         _finish_job(task_key, prompt_id, outputs, success=False)
         return
 
     _send(sid, "comfymodal.status", {"message": "", "prompt_id": prompt_id})
-
-    # Desktop installs serve type=output from a redirected directory (ComfyUI-Shared\output),
-    # so the hardcoded <root>/output would make previews 404. Ask ComfyUI where output lives.
-    try:
-        import folder_paths as _fp
-        output_dir = _fp.get_output_directory()
-    except Exception:
-        output_dir = os.path.join(_COMFYUI_ROOT, "output")
-    os.makedirs(output_dir, exist_ok=True)
-
-    for img in result.get("images", []):
-        img_bytes = base64.b64decode(img["data"])
-        local_filename = img["filename"]
-        local_path = _unique_path(output_dir, local_filename)
-        local_filename = os.path.basename(local_path)
-        with open(local_path, "wb") as f:
-            f.write(img_bytes)
-
-        node_id = img["node_id"]
-        img_entry = {"filename": local_filename, "subfolder": "", "type": "output"}
-
-        if node_id not in outputs:
-            outputs[node_id] = {"images": []}
-        outputs[node_id]["images"].append(img_entry)
-
-        _send(sid, "executed", {
-            "node": node_id,
-            "display_node": node_id,
-            "prompt_id": prompt_id,
-            "output": {"images": [img_entry]},
-        })
-
-    for vid in result.get("videos", []):
-        vid_bytes = base64.b64decode(vid["data"])
-        local_filename = vid["filename"]
-        local_path = _unique_path(output_dir, local_filename)
-        local_filename = os.path.basename(local_path)
-        with open(local_path, "wb") as f:
-            f.write(vid_bytes)
-
-        node_id = vid["node_id"]
-        vid_entry = {"filename": local_filename, "subfolder": "", "type": "output"}
-
-        if node_id not in outputs:
-            outputs[node_id] = {"images": [], "animated": (True,)}
-        outputs[node_id].setdefault("images", []).append(vid_entry)
-        outputs[node_id]["animated"] = (True,)
-
-        _send(sid, "executed", {
-            "node": node_id,
-            "display_node": node_id,
-            "prompt_id": prompt_id,
-            "output": {"images": [vid_entry], "animated": [True]},
-        })
-
     _send(sid, "executing", {"node": None, "display_node": None, "prompt_id": prompt_id})
     _send(sid, "execution_success", {"prompt_id": prompt_id})
-    _finish_job(task_key, prompt_id, outputs, success=True)
+    _finish_job(task_key, prompt_id, outputs, success=success)
 
 
 if _server:
@@ -894,8 +1132,15 @@ if _server:
 
     @_server.routes.post("/comfymodal/hf-token")
     async def modal_hf_token_set(request: web.Request) -> web.Response:
-        body = await request.json()
-        token = body.get("token", "").strip()
+        if not _same_origin_ok(request):
+            return _forbidden()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"status": "error", "message": "JSON object required"}, status=400)
+        token = str(body.get("token", "") or "").strip()
         if token and not token.startswith("hf_"):
             return web.json_response({"status": "error", "message": "HF token must start with hf_"}, status=400)
         _write_hf_token(token)
@@ -903,9 +1148,16 @@ if _server:
 
     @_server.routes.post("/comfymodal/auth/setup")
     async def modal_auth_setup(request: web.Request) -> web.Response:
-        body = await request.json()
-        token_id = body.get("token_id", "").strip()
-        token_secret = body.get("token_secret", "").strip()
+        if not _same_origin_ok(request):
+            return _forbidden()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"status": "error", "message": "JSON object required"}, status=400)
+        token_id = str(body.get("token_id", "") or "").strip()
+        token_secret = str(body.get("token_secret", "") or "").strip()
         if not token_id or not token_secret:
             return web.json_response({"status": "error", "message": "token_id and token_secret required"}, status=400)
         if not token_id.startswith("ak-") or not token_secret.startswith("as-"):
@@ -913,43 +1165,52 @@ if _server:
         try:
             _write_modal_toml(token_id, token_secret)
         except Exception as e:
-            return web.json_response({"status": "error", "message": str(e)}, status=500)
-        t = threading.Thread(target=_run_deploy_background, daemon=True)
-        t.start()
+            return web.json_response({"status": "error", "message": str(e)}, status=400)
+        _start_deploy()
         return web.json_response({"status": "ok"})
 
     @_server.routes.post("/comfymodal/prompt")
     async def modal_prompt(request: web.Request) -> web.Response:
         global _queue_worker_started, _item_counter
 
-        body = await request.json()
-        workflow = body.get("prompt", body)
+        if not _same_origin_ok(request):
+            return _forbidden()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": validation_error("Invalid JSON body"), "node_errors": {}}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": validation_error("JSON object required"), "node_errors": {}}, status=400)
+        workflow = body.get("prompt")
+        if not isinstance(workflow, dict):
+            return web.json_response({"error": validation_error("No prompt provided"), "node_errors": {}}, status=400)
         client_id = body.get("client_id", str(uuid.uuid4()))
         prompt_id = str(uuid.uuid4())
 
         # Reject what can never run before a GPU container is started for it.
         extra = body.get("extra_data") if isinstance(body.get("extra_data"), dict) else {}
         pnginfo = extra.get("extra_pnginfo") if isinstance(extra.get("extra_pnginfo"), dict) else {}
-        if isinstance(workflow, dict):
-            preflight = await _run_preflight(
-                strip_placeholder_prefixes(workflow, collect_placeholder_names(Path(_MODELS_ROOT))),
-                pnginfo.get("workflow"),
+        preflight = await _run_preflight(
+            strip_placeholder_prefixes(workflow, collect_placeholder_names(Path(_MODELS_ROOT))),
+            pnginfo.get("workflow"),
+        )
+        if preflight.rejected:
+            return web.json_response(
+                {
+                    "error": preflight.error,
+                    "node_errors": preflight.node_errors,
+                    "modal_missing_models": preflight.downloads,
+                },
+                status=400,
             )
-            if preflight.rejected:
-                return web.json_response(
-                    {
-                        "error": preflight.error,
-                        "node_errors": preflight.node_errors,
-                        "modal_missing_models": preflight.downloads,
-                    },
-                    status=400,
-                )
 
         import time
         async with _counter_lock:
             _item_counter += 1
             item_id = _item_counter
-            extra_data = {"client_id": client_id, "create_time": int(time.time() * 1000)}
+            extra_data = dict(extra)
+            extra_data["client_id"] = client_id
+            extra_data.setdefault("create_time", int(time.time() * 1000))
             item = (_item_counter, prompt_id, workflow, extra_data, list(workflow.keys()), {})
 
         pq = _pq()
@@ -973,12 +1234,19 @@ if _server:
 
     @_server.routes.post("/comfymodal/models/batch-install")
     async def modal_batch_model_install(request: web.Request) -> web.Response:
-        body = await request.json()
+        if not _same_origin_ok(request):
+            return _forbidden()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"status": "error", "message": "JSON object required"}, status=400)
         items = body.get("items", [])
-        if not items:
+        if not isinstance(items, list) or not items:
             return web.json_response({"status": "error", "message": "items required"}, status=400)
         for it in items:
-            if not it.get("url") or not it.get("filename"):
+            if not isinstance(it, dict) or not it.get("url") or not it.get("filename"):
                 return web.json_response({"status": "error", "message": "each item needs url and filename"}, status=400)
         try:
             results = await batch_download_models(items, hf_token=_read_hf_token())
@@ -992,10 +1260,17 @@ if _server:
 
     @_server.routes.post("/comfymodal/model/install")
     async def modal_model_install(request: web.Request) -> web.Response:
-        body = await request.json()
-        url = body.get("url", "")
-        filename = body.get("filename", "")
-        save_path = body.get("save_path", "checkpoints")
+        if not _same_origin_ok(request):
+            return _forbidden()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"status": "error", "message": "JSON object required"}, status=400)
+        url = str(body.get("url", "") or "")
+        filename = str(body.get("filename", "") or "")
+        save_path = str(body.get("save_path", "checkpoints") or "checkpoints")
 
         if not url or not filename:
             return web.json_response(
@@ -1015,8 +1290,7 @@ if _server:
     async def modal_deploy_status(request: web.Request) -> web.Response:
         resp = dict(_deploy_status)
         resp.setdefault("has_log", os.path.isfile(_DEPLOY_LOG_FILE))
-        if resp.get("state") != "error":
-            resp.setdefault("details", "")
+        resp.setdefault("details", "")
         return web.json_response(resp)
 
     @_server.routes.get("/comfymodal/deploy/log")
@@ -1034,15 +1308,16 @@ if _server:
                     log = f.read()
         except FileNotFoundError:
             log = ""
+        except OSError as e:
+            log = f"(could not read deploy log: {e})"
         return web.json_response({"log": log})
 
     @_server.routes.post("/comfymodal/deploy")
     async def modal_deploy_trigger(request: web.Request) -> web.Response:
-        if _deploy_status.get("state") == "deploying":
-            return web.json_response({"status": "already_deploying"})
-        t = threading.Thread(target=_run_deploy_background, daemon=True)
-        t.start()
-        return web.json_response({"status": "started"})
+        if not _same_origin_ok(request):
+            return _forbidden()
+        started = _start_deploy()
+        return web.json_response({"status": "started" if started else "already_deploying"})
 
     @_server.routes.get("/comfymodal/comfyui/versions")
     async def modal_comfyui_versions(request: web.Request) -> web.Response:
@@ -1050,13 +1325,19 @@ if _server:
         tags, error = await _get_comfy_tags(force=force)
         available = [t["version"] for t in tags]
         local_version = read_local_version(_COMFYUI_ROOT)
+        _ensure_deployed_pin()
         pinned = read_pinned(_COMFYAPP_PATH)
+        deployed = _get_deployed_pin()
         recommended, reason = pick_recommended(local_version, available)
         return web.json_response({
             "status": "ok",
             "local_version": local_version,
-            "modal_version": pinned.get("version"),
-            "modal_commit": pinned.get("commit"),
+            "modal_version": deployed.get("version"),
+            "modal_commit": deployed.get("commit"),
+            "pinned_version": pinned.get("version"),
+            "pinned_commit": pinned.get("commit"),
+            "deployed_app_version": _get_deployed_version(),
+            "pinned_app_version": pinned.get("app_version"),
             "latest_version": available[0] if available else None,
             "recommended_version": recommended,
             "recommended_reason": reason,
@@ -1067,11 +1348,9 @@ if _server:
 
     @_server.routes.post("/comfymodal/comfyui/version")
     async def modal_set_comfyui_version(request: web.Request) -> web.Response:
-        if _deploy_status.get("state") == "deploying":
-            return web.json_response(
-                {"status": "error", "message": "A deploy is already in progress"},
-                status=409,
-            )
+        global _deploy_status
+        if not _same_origin_ok(request):
+            return _forbidden()
         try:
             body = await request.json()
         except Exception:
@@ -1079,7 +1358,9 @@ if _server:
                 {"status": "error", "message": "JSON body with a version is required"},
                 status=400,
             )
-        raw = str(body.get("version", "")).strip()
+        if not isinstance(body, dict):
+            return web.json_response({"status": "error", "message": "JSON object required"}, status=400)
+        raw = str(body.get("version", "") or "").strip()
         tags, error = await _get_comfy_tags()
         if not tags:
             detail = f": {error}" if error else ""
@@ -1108,14 +1389,21 @@ if _server:
                 {"status": "error", "message": f"Could not resolve commit for v{version}: {e}"},
                 status=500,
             )
-        if read_pinned(_COMFYAPP_PATH).get("commit") == commit:
-            return web.json_response({"status": "ok", "already": True, "version": version, "commit": commit})
-        try:
-            app_version = await asyncio.to_thread(set_pinned_version, _COMFYAPP_PATH, version, commit)
-        except Exception as e:
-            return web.json_response({"status": "error", "message": str(e)}, status=500)
-        t = threading.Thread(target=_run_deploy_background, daemon=True)
-        t.start()
+        with _deploy_lock:
+            if _deploy_status.get("state") == "deploying":
+                return web.json_response(
+                    {"status": "error", "message": "A deploy is already in progress"},
+                    status=409,
+                )
+            if _is_pin_deployed(commit):
+                return web.json_response({"status": "ok", "already": True, "version": version, "commit": commit})
+            try:
+                app_version = set_pinned_version(_COMFYAPP_PATH, version, commit)
+            except Exception as e:
+                return web.json_response({"status": "error", "message": str(e)}, status=500)
+            _deploy_status = {"state": "deploying", "message": "Running modal deploy..."}
+            t = threading.Thread(target=_run_deploy_background, daemon=True)
+            t.start()
         return web.json_response({
             "status": "deploying",
             "version": version,
@@ -1123,18 +1411,56 @@ if _server:
             "app_version": app_version,
         })
 
+    @_server.routes.get("/comfymodal/gpus")
+    async def modal_list_gpus(request: web.Request) -> web.Response:
+        force = request.rel_url.query.get("force") == "1"
+        try:
+            result = await asyncio.to_thread(get_gpu_prices, force)
+            return web.json_response({"status": "ok", **result})
+        except Exception as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=500)
+
     @_server.routes.get("/comfymodal/config")
     async def modal_get_config(request: web.Request) -> web.Response:
-        return web.json_response({"gpu": get_gpu()})
+        return web.json_response({
+            "gpu": get_gpu(),
+            "scaledown_window": get_scaledown_window(),
+        })
 
     @_server.routes.post("/comfymodal/config")
     async def modal_set_config(request: web.Request) -> web.Response:
-        body = await request.json()
-        gpu = body.get("gpu", "")
-        if not gpu:
-            return web.json_response({"status": "error", "message": "gpu required"}, status=400)
-        set_gpu(gpu)
-        return web.json_response({"status": "ok", "gpu": get_gpu()})
+        if not _same_origin_ok(request):
+            return _forbidden()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"status": "error", "message": "JSON object required"}, status=400)
+        if "gpu" not in body and "scaledown_window" not in body:
+            return web.json_response({"status": "error", "message": "gpu or scaledown_window required"}, status=400)
+        gpu = None
+        if "gpu" in body:
+            gpu = normalize_gpu(body.get("gpu"))
+            if not gpu:
+                return web.json_response({"status": "error", "message": "Unknown or invalid GPU"}, status=400)
+        window = None
+        if "scaledown_window" in body:
+            try:
+                window = int(body.get("scaledown_window"))
+                if not 2 <= window <= 3600:
+                    raise ValueError("scaledown_window must be between 2 and 3600 seconds")
+            except (TypeError, ValueError) as e:
+                return web.json_response({"status": "error", "message": str(e)}, status=400)
+        if gpu is not None:
+            set_gpu(gpu)
+        if window is not None:
+            set_scaledown_window(window)
+        return web.json_response({
+            "status": "ok",
+            "gpu": get_gpu(),
+            "scaledown_window": get_scaledown_window(),
+        })
 
     @_server.routes.get("/comfymodal/health")
     async def modal_health(request: web.Request) -> web.Response:
@@ -1148,7 +1474,7 @@ if _server:
             else:
                 return web.json_response({"status": state, "message": _deploy_status.get("message", "")}, status=503)
         try:
-            result = await asyncio.wait_for(health_check(), timeout=10)
+            result = await asyncio.wait_for(health_check(), timeout=190)
             return web.json_response(result)
         except asyncio.TimeoutError:
             return web.json_response({"status": "error", "message": "timeout"}, status=503)
@@ -1163,10 +1489,48 @@ if _server:
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=503)
 
+    async def _cancel_prompt_id(prompt_id: str) -> bool:
+        cancelled = False
+        pq = _pq()
+        if pq is not None:
+            import heapq
+            with pq.mutex:
+                before = len(pq.queue)
+                pq.queue[:] = [
+                    it for it in pq.queue
+                    if not (isinstance(it, tuple) and len(it) > 1 and it[1] == prompt_id)
+                ]
+                if len(pq.queue) != before:
+                    heapq.heapify(pq.queue)
+                    pq.server.queue_updated()
+                    cancelled = True
+        try:
+            if await asyncio.to_thread(cancel_prompt, prompt_id):
+                cancelled = True
+        except Exception as e:
+            print(f"[comfyui-modal] Cancel failed for {prompt_id}: {e}")
+        return cancelled
+
     @_server.routes.delete("/comfymodal/cancel/{client_id}")
     async def modal_cancel(request: web.Request) -> web.Response:
-        client_id = request.match_info.get("client_id", "")
-        return web.json_response({"status": "not_supported"}, status=404)
+        prompt_id = request.match_info.get("client_id", "")
+        if not _same_origin_ok(request):
+            return _forbidden()
+        cancelled = await _cancel_prompt_id(prompt_id)
+        return web.json_response({"status": "cancelled" if cancelled else "not_found"})
+
+    @_server.routes.post("/comfymodal/cancel")
+    async def modal_cancel_post(request: web.Request) -> web.Response:
+        if not _same_origin_ok(request):
+            return _forbidden()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict) or not body.get("prompt_id"):
+            return web.json_response({"status": "error", "message": "prompt_id required"}, status=400)
+        cancelled = await _cancel_prompt_id(str(body["prompt_id"]))
+        return web.json_response({"status": "cancelled" if cancelled else "not_found"})
 
     @_server.routes.get("/comfymodal/models")
     async def modal_list_models(request: web.Request) -> web.Response:
@@ -1176,10 +1540,10 @@ if _server:
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=503)
 
-        remote_models = remote.get("models", []) if isinstance(remote, dict) else []
+        remote_files = _remote_model_files(remote)
         # The listing covers every folder on the volume, so prune stale placeholders everywhere.
-        sync = _sync_placeholders_safe(remote_models)
-        result = _group_models_for_panel(remote_models)
+        sync = _sync_placeholders_safe(remote_files)
+        result = _group_models_for_panel(remote_files)
         models_root = Path(_MODELS_ROOT)
         for files in result.values():
             for f in files:
@@ -1190,9 +1554,16 @@ if _server:
     @_server.routes.post("/comfymodal/models/inject")
     async def modal_inject_placeholder(request: web.Request) -> web.Response:
         """Create a local modal-<filename> placeholder so node dropdowns list the model."""
-        body = await request.json()
-        folder = body.get("folder", "")
-        filename = body.get("filename", "")
+        if not _same_origin_ok(request):
+            return _forbidden()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"status": "error", "message": "JSON object required"}, status=400)
+        folder = str(body.get("folder", "") or "")
+        filename = str(body.get("filename", "") or "")
         models_root = Path(_MODELS_ROOT)
         if local_reference(models_root, folder, filename) == "file":
             return web.json_response({"status": "ok", "local": "file", "name": filename})
@@ -1205,10 +1576,17 @@ if _server:
                 {"status": "error", "message": f"Cannot create a placeholder for {folder}/{filename}"},
                 status=400,
             )
-        return web.json_response({"status": "ok", "local": "placeholder", "name": dest.name})
+        return web.json_response({
+            "status": "ok",
+            "local": "placeholder",
+            "name": dest.relative_to(models_root / folder).as_posix(),
+        })
 
+    @_server.routes.delete("/comfymodal/models/{folder}/{filename:.+}")
     @_server.routes.delete("/comfymodal/models/{folder}/{filename}")
     async def modal_delete_model(request: web.Request) -> web.Response:
+        if not _same_origin_ok(request):
+            return _forbidden()
         folder = request.match_info.get("folder", "")
         filename = request.match_info.get("filename", "")
         if not folder or not filename:
@@ -1226,37 +1604,24 @@ if _server:
     async def modal_sync_status(request: web.Request) -> web.Response:
         """Get sync status: compare local models/custom_nodes with remote volumes."""
         try:
-            # Get remote volume status
             remote = await get_sync_status()
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=503)
 
-        # get_volume_status lists every folder, so stale placeholders can be pruned everywhere.
-        placeholder_sync = _sync_placeholders_safe(remote.get("models", []))
+        remote_files = _remote_model_files(remote)
+        placeholder_sync = _sync_placeholders_safe(remote_files)
 
-        # Scan local models
-        models_root = _MODELS_ROOT
-        local_models = []
-        if os.path.isdir(models_root):
-            for folder in os.listdir(models_root):
-                folder_path = os.path.join(models_root, folder)
-                if not os.path.isdir(folder_path):
-                    continue
-                for fname in os.listdir(folder_path):
-                    fpath = os.path.join(folder_path, fname)
-                    if os.path.isfile(fpath) and not fname.startswith("."):
-                        size = os.path.getsize(fpath)
-                        if size > 0:  # skip empty placeholder files
-                            local_models.append({"folder": folder, "name": fname, "size": size})
+        local_models_full = _scan_local_models(_MODELS_ROOT)
+        local_models = [
+            {"folder": m["folder"], "name": m["name"], "size": m["size"]}
+            for m in local_models_full
+        ]
 
-        # Scan local custom nodes (this plugin itself is never sent to Modal)
         cn_root = _custom_nodes_root()
         local_custom_nodes = list_local_entries(cn_root, exclude={_SELF_NODE_NAME})
         local_fingerprints = await asyncio.to_thread(fingerprint_entries, cn_root, local_custom_nodes)
 
-        # Compare
-        remote_models = remote.get("models", [])
-        remote_model_keys = {f"{m['folder']}/{m['name']}" for m in remote_models}
+        remote_model_keys = {f"{m['folder']}/{m['name']}" for m in remote_files if isinstance(m, dict)}
         local_model_keys = {f"{m['folder']}/{m['name']}" for m in local_models}
 
         synced_models = [m for m in local_models if f"{m['folder']}/{m['name']}" in remote_model_keys]
@@ -1265,7 +1630,6 @@ if _server:
         remote_cn = set(remote.get("custom_node_entries", remote.get("custom_nodes", [])))
         remote_fingerprints = remote.get("custom_node_fingerprints")
         if isinstance(remote_fingerprints, dict):
-            # Pending also covers entries that changed locally since the last sync.
             pending_cn = list(plan_sync(local_fingerprints, remote_fingerprints).upload)
         else:
             pending_cn = sorted(set(local_custom_nodes) - remote_cn)
@@ -1275,7 +1639,7 @@ if _server:
             "status": "ok",
             "models": {
                 "local": local_models,
-                "remote": remote_models,
+                "remote": remote_files,
                 "synced": synced_models,
                 "pending": pending_models,
             },
@@ -1294,31 +1658,20 @@ if _server:
     @_server.routes.post("/comfymodal/sync/models")
     async def modal_sync_models(request: web.Request) -> web.Response:
         """Upload local models that are not yet on the remote volume."""
+        if not _same_origin_ok(request):
+            return _forbidden()
         try:
             remote = await get_sync_status()
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=503)
 
-        remote_model_keys = {f"{m['folder']}/{m['name']}" for m in remote.get("models", [])}
+        remote_files = _remote_model_files(remote)
+        remote_model_keys = {f"{m['folder']}/{m['name']}" for m in remote_files if isinstance(m, dict)}
 
-        # Scan local models
-        models_root = _MODELS_ROOT
-        to_upload = []
-        if os.path.isdir(models_root):
-            for folder in os.listdir(models_root):
-                folder_path = os.path.join(models_root, folder)
-                if not os.path.isdir(folder_path):
-                    continue
-                for fname in os.listdir(folder_path):
-                    fpath = os.path.join(folder_path, fname)
-                    if not os.path.isfile(fpath) or fname.startswith("."):
-                        continue
-                    size = os.path.getsize(fpath)
-                    if size == 0:
-                        continue
-                    key = f"{folder}/{fname}"
-                    if key not in remote_model_keys:
-                        to_upload.append({"folder": folder, "name": fname, "path": fpath, "size": size})
+        to_upload = [
+            m for m in _scan_local_models(_MODELS_ROOT)
+            if f"{m['folder']}/{m['name']}" not in remote_model_keys
+        ]
 
         if not to_upload:
             return web.json_response({"status": "ok", "message": "All models already synced", "uploaded": 0})
@@ -1340,11 +1693,9 @@ if _server:
 
     @_server.routes.post("/comfymodal/sync/custom-nodes")
     async def modal_sync_custom_nodes(request: web.Request) -> web.Response:
-        """Make the Modal volume mirror the local custom_nodes directory.
-
-        Only entries that changed since the last sync are uploaded; entries that
-        no longer exist locally are removed from the volume.
-        """
+        """Make the Modal volume mirror the local custom_nodes directory."""
+        if not _same_origin_ok(request):
+            return _forbidden()
         cn_root = _custom_nodes_root()
         if not cn_root.is_dir():
             return web.json_response({"status": "error", "message": "custom_nodes directory not found"}, status=400)
@@ -1380,4 +1731,4 @@ if _server:
             "removed": list(plan.delete),
         })
 
-    print("[comfyui-modal] Routes registered: /comfymodal/prompt, /comfymodal/model/install, /comfymodal/models/batch-install, /comfymodal/health, /comfymodal/object_info, /comfymodal/cancel/{id}, /comfymodal/models, /comfymodal/models/inject, /comfymodal/sync/status, /comfymodal/sync/models, /comfymodal/sync/custom-nodes")
+    print("[comfyui-modal] Routes registered: /comfymodal/prompt, /comfymodal/model/install, /comfymodal/models/batch-install, /comfymodal/health, /comfymodal/object_info, /comfymodal/cancel/{id}, /comfymodal/models, /comfymodal/models/inject, /comfymodal/sync/status, /comfymodal/sync/models, /comfymodal/sync/custom-nodes, /comfymodal/config, /comfymodal/gpus")

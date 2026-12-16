@@ -5,7 +5,12 @@ const MODAL_PREFIX = "/comfymodal";
 
 // Sections shown in the Models panel (order matters).
 // "checkpoints" groups: checkpoints/ + diffusion_models/ + unet/
-const FOLDERS = ["checkpoints", "loras", "vae", "controlnet", "upscale_models", "embeddings", "clip", "text_encoders"];
+const FOLDERS = [
+  "checkpoints", "loras", "vae", "controlnet", "upscale_models", "embeddings",
+  "clip", "text_encoders", "model_patches", "clip_vision", "style_models",
+  "vae_approx", "hypernetworks", "gligen", "photomaker",
+  "latent_upscale_models", "audio_encoders", "frame_interpolation",
+];
 
 // Folders available in the "Add Model" download dropdown
 const DOWNLOAD_FOLDERS = [
@@ -30,10 +35,18 @@ const DOWNLOAD_FOLDERS = [
   "frame_interpolation",
 ];
 
-const GPU_OPTIONS = [
-  { value: "a10g",  label: "A10G - 24GB VRAM (recommended, ~$0.60/hr)" },
-  { value: "a100",  label: "A100 - 40GB VRAM (large models, ~$1.10/hr)" },
-  { value: "t4",    label: "T4 - 16GB VRAM (budget, ~$0.30/hr)" },
+const FALLBACK_GPU_OPTIONS = [
+  { id: "T4", name: "Nvidia T4", price_per_hour: 0.54 },
+  { id: "L4", name: "Nvidia L4", price_per_hour: 0.742 },
+  { id: "A10", name: "Nvidia A10", price_per_hour: 0.99 },
+  { id: "L40S", name: "Nvidia L40S", price_per_hour: 1.991 },
+  { id: "A100-40GB", name: "Nvidia A100, 40 GB", price_per_hour: 2.189 },
+  { id: "A100-80GB", name: "Nvidia A100, 80 GB", price_per_hour: 2.689 },
+  { id: "RTX-PRO-6000", name: "Nvidia RTX PRO 6000", price_per_hour: 3.391 },
+  { id: "H100", name: "Nvidia H100 SXM5", price_per_hour: 4.291 },
+  { id: "H200", name: "Nvidia H200 SXM", price_per_hour: 4.99 },
+  { id: "B200", name: "Nvidia B200", price_per_hour: 7.492 },
+  { id: "B300", name: "Nvidia B300", price_per_hour: 8.989 },
 ];
 
 const STORAGE_KEY_GPU    = "comfymodal_gpu";
@@ -59,6 +72,7 @@ let _onDeployReady = null;
 let _deployState = "idle";
 let _hasChanges = false;
 let _deployWarning = "";
+let _deployMessage = "";
 // What the current job is doing before/while it runs on Modal (uploads, sync, ...).
 let _jobMessage = "";
 
@@ -84,7 +98,7 @@ function updateStatusBanner() {
     color = "#f5a623";
     animation = "statusPulse 1.5s ease-in-out infinite";
   } else if (_deployState === "error") {
-    text = "Error";
+    text = "Error" + (_deployMessage ? ": " + _deployMessage : "");
     bg = "#3d1010";
     color = "#e05050";
   } else if (_jobMessage) {
@@ -122,9 +136,7 @@ function updateStatusBanner() {
 
 function setDeployBanner(state, message) {
   _deployState = state;
-  if (state === "error" && statusBannerTextEl) {
-    statusBannerTextEl.textContent = "Error: " + (message || "Unknown error");
-  }
+  _deployMessage = state === "error" ? String(message || "Unknown error") : "";
   updateStatusBanner();
   updateDeployLogButton();
 }
@@ -240,22 +252,33 @@ async function showDeployLogOverlay() {
 }
 
 async function pollDeployStatus() {
+  const scheduleNext = () => {
+    if (_deployPollTimer) clearTimeout(_deployPollTimer);
+    _deployPollTimer = setTimeout(pollDeployStatus, 3000);
+  };
   try {
     const resp = await api.fetchApi(`${MODAL_PREFIX}/deploy/status`);
-    if (!resp.ok) return;
+    if (!resp.ok) {
+      scheduleNext();
+      return;
+    }
     const data = await resp.json();
     setDeployBanner(data.state, data.message);
     if (data.state === "deploying") {
-      _deployPollTimer = setTimeout(pollDeployStatus, 3000);
+      scheduleNext();
     } else if (data.state === "ready") {
+      if (_deployPollTimer) { clearTimeout(_deployPollTimer); _deployPollTimer = null; }
       _hasChanges = false;
       _deployWarning = data.warning ? data.message : "";
       updateStatusBanner();
       if (_onDeployReady) { const cb = _onDeployReady; _onDeployReady = null; cb(true); }
     } else if (data.state === "error") {
+      if (_deployPollTimer) { clearTimeout(_deployPollTimer); _deployPollTimer = null; }
       if (_onDeployReady) { const cb = _onDeployReady; _onDeployReady = null; cb(false); }
     }
-  } catch {}
+  } catch {
+    scheduleNext();
+  }
 }
 
 function startDeployPoll() {
@@ -571,7 +594,8 @@ function renderModelList(data) {
         delBtn.disabled = true;
         delBtn.textContent = "\u2026";
         try {
-          const r = await api.fetchApi(`${MODAL_PREFIX}/models/${file.folder ?? folder}/${encodeURIComponent(file.name)}`, { method: "DELETE" });
+          const encodedName = String(file.name).split("/").map(encodeURIComponent).join("/");
+          const r = await api.fetchApi(`${MODAL_PREFIX}/models/${encodeURIComponent(file.folder ?? folder)}/${encodedName}`, { method: "DELETE" });
           const result = await r.json();
           if (result.status === "ok") {
             row.remove();
@@ -916,38 +940,152 @@ function buildPanel() {
 
   const gpuSelect = document.createElement("select");
   gpuSelect.style.cssText = inputStyle() + "flex:1; margin:0;";
-  for (const opt of GPU_OPTIONS) {
-    const o = document.createElement("option");
-    o.value = opt.value;
-    o.textContent = opt.label;
-    gpuSelect.appendChild(o);
-  }
+  gpuSelect.disabled = true;
 
-  const savedGpu = localStorage.getItem(STORAGE_KEY_GPU) || "a10g";
-  gpuSelect.value = savedGpu;
-  window._comfyModalGpu = savedGpu;
-
-  gpuSelect.addEventListener("change", async () => {
-    const gpu = gpuSelect.value;
-    localStorage.setItem(STORAGE_KEY_GPU, gpu);
-    window._comfyModalGpu = gpu;
-    try {
-      await api.fetchApi(`${MODAL_PREFIX}/config`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ gpu }),
-      });
-    } catch {}
-  });
+  const gpuRefreshBtn = document.createElement("button");
+  gpuRefreshBtn.textContent = "\u21BA";
+  gpuRefreshBtn.title = "Refresh GPUs and live Modal prices";
+  gpuRefreshBtn.style.cssText = btnStyle() + "flex:0 0 auto; width:auto;";
 
   gpuRow.appendChild(gpuLabel);
   gpuRow.appendChild(gpuSelect);
+  gpuRow.appendChild(gpuRefreshBtn);
   gpuSection.appendChild(gpuRow);
+
+  const idleRow = document.createElement("div");
+  idleRow.style.cssText = "display:flex; align-items:center; gap:8px;";
+  const idleLabel = document.createElement("span");
+  idleLabel.style.cssText = "font-size:12px; color:#aaa; font-weight:600; flex-shrink:0;";
+  idleLabel.textContent = "Sleep after";
+  const scaledownInput = document.createElement("input");
+  scaledownInput.type = "number";
+  scaledownInput.min = "2";
+  scaledownInput.max = "3600";
+  scaledownInput.step = "1";
+  scaledownInput.value = "10";
+  scaledownInput.style.cssText = inputStyle() + "width:90px; margin:0;";
+  const scaledownUnit = document.createElement("span");
+  scaledownUnit.style.cssText = "font-size:11px; color:#888;";
+  scaledownUnit.textContent = "seconds idle (2\u20133600)";
+  idleRow.appendChild(idleLabel);
+  idleRow.appendChild(scaledownInput);
+  idleRow.appendChild(scaledownUnit);
+  gpuSection.appendChild(idleRow);
 
   const gpuHint = document.createElement("div");
   gpuHint.style.cssText = "font-size: 11px; color: #666; line-height: 1.4;";
-  gpuHint.textContent = "You only pay while generating. Container shuts down when idle.";
+  gpuHint.textContent = "Container sleeps after idle time; next run cold-starts. Prices are live from modal.com/pricing.";
   gpuSection.appendChild(gpuHint);
+
+  let _config = { gpu: "A10", scaledown_window: 10 };
+  let _gpuList = FALLBACK_GPU_OPTIONS.slice();
+
+  function gpuById(id) {
+    return _gpuList.find((g) => g.id === id) || null;
+  }
+
+  function renderGpuOptions(selected) {
+    gpuSelect.innerHTML = "";
+    for (const g of _gpuList) {
+      const o = document.createElement("option");
+      o.value = g.id;
+      const hourly = Number(g.price_per_hour || 0);
+      o.textContent = `${g.name} - $${hourly.toFixed(2)}/hr` + (g.price_per_sec ? ` ($${g.price_per_sec}/s)` : "");
+      gpuSelect.appendChild(o);
+    }
+    if (selected && !gpuById(selected)) {
+      const o = document.createElement("option");
+      o.value = selected;
+      o.textContent = selected + " (saved)";
+      gpuSelect.appendChild(o);
+    }
+    gpuSelect.value = selected || "A10";
+    gpuSelect.disabled = !isCloudMode;
+    updateCostHint();
+  }
+
+  function updateCostHint() {
+    const g = gpuById(_config.gpu);
+    const sec = Number(_config.scaledown_window || 10);
+    gpuHint.textContent = g
+      ? `$${Number(g.price_per_hour || 0).toFixed(2)}/hr while running. Sleeps ${sec}s after the last request. Prices from modal.com/pricing.`
+      : `Sleeps ${sec}s after the last request. Prices from modal.com/pricing.`;
+  }
+
+  async function saveConfig(patch) {
+    try {
+      const resp = await api.fetchApi(`${MODAL_PREFIX}/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.status !== "ok") throw new Error(data.message || `HTTP ${resp.status}`);
+      _config = { gpu: data.gpu, scaledown_window: data.scaledown_window };
+      localStorage.setItem(STORAGE_KEY_GPU, _config.gpu);
+      window._comfyModalGpu = _config.gpu;
+      gpuSelect.value = _config.gpu;
+      scaledownInput.value = String(_config.scaledown_window);
+      updateCostHint();
+      return true;
+    } catch (e) {
+      showToast("Config error: " + e.message, "error");
+      gpuSelect.value = _config.gpu;
+      scaledownInput.value = String(_config.scaledown_window);
+      updateCostHint();
+      return false;
+    }
+  }
+
+  async function loadGpus(force = false) {
+    try {
+      const resp = await api.fetchApi(`${MODAL_PREFIX}/gpus${force ? "?force=1" : ""}`);
+      const data = await resp.json();
+      if (resp.ok && data.status === "ok" && Array.isArray(data.gpus) && data.gpus.length) {
+        _gpuList = data.gpus;
+        if (data.source === "fallback" && data.error) {
+          console.warn("[comfyui-modal] Live GPU prices unavailable, using fallback:", data.error);
+        }
+      }
+    } catch {}
+    renderGpuOptions(_config.gpu);
+  }
+
+  async function loadConfig() {
+    try {
+      const resp = await api.fetchApi(`${MODAL_PREFIX}/config`);
+      const data = await resp.json();
+      if (resp.ok && data.gpu) {
+        _config = {
+          gpu: data.gpu,
+          scaledown_window: Number(data.scaledown_window || 10),
+        };
+      }
+    } catch {}
+    scaledownInput.value = String(_config.scaledown_window);
+    renderGpuOptions(_config.gpu);
+  }
+
+  gpuSelect.addEventListener("change", async () => {
+    const selected = gpuSelect.value;
+    _config.gpu = selected;
+    updateCostHint();
+    await saveConfig({ gpu: selected });
+  });
+
+  scaledownInput.addEventListener("change", async () => {
+    const value = Number(scaledownInput.value);
+    if (!Number.isInteger(value) || value < 2 || value > 3600) {
+      showToast("Sleep time must be an integer between 2 and 3600 seconds", "error");
+      scaledownInput.value = String(_config.scaledown_window);
+      return;
+    }
+    _config.scaledown_window = value;
+    updateCostHint();
+    await saveConfig({ scaledown_window: value });
+  });
+  scaledownInput.addEventListener("keydown", (e) => { if (e.key === "Enter") scaledownInput.blur(); });
+  gpuRefreshBtn.onclick = () => loadGpus(true);
 
   // -- Status row --
   const statusRow = document.createElement("div");
@@ -1347,18 +1485,34 @@ function buildPanel() {
       const data = await resp.json();
 
       if (data.status === "ok") {
-        data.results.forEach((res, i) => {
+        let failed = 0;
+        (data.results || []).forEach((res, i) => {
           const entry = pending[i];
           if (!entry) return;
+          if (res && res.status === "error") {
+            failed++;
+            entry.state = "queued";
+            if (entry.statusEl) {
+              entry.statusEl.textContent = "\u2717 " + (res.message || "failed");
+              entry.statusEl.style.color = "#e05";
+            }
+            if (entry.removeBtn) entry.removeBtn.disabled = false;
+            return;
+          }
           entry.state = "done";
           if (entry.statusEl) {
-            entry.statusEl.textContent = res.skipped ? "\u2713 already exists" : "\u2713 done";
+            entry.statusEl.textContent = res?.skipped ? "\u2713 already exists" : "\u2713 done";
             entry.statusEl.style.color = "#7ed321";
           }
         });
-        batchStatusEl.style.color = "#7ed321";
-        batchStatusEl.textContent = `Done - ${pending.length} model(s) downloaded.`;
-        showToast(`${pending.length} model(s) downloaded!`, "success");
+        batchStatusEl.style.color = failed ? "#e05050" : "#7ed321";
+        batchStatusEl.textContent = failed
+          ? `${pending.length - failed} done, ${failed} failed.`
+          : `Done - ${pending.length} model(s) downloaded.`;
+        showToast(
+          failed ? `${failed} download(s) failed` : `${pending.length} model(s) downloaded!`,
+          failed ? "error" : "success",
+        );
         await loadModels();
         await refreshNodeDropdowns();
       } else {
@@ -1552,8 +1706,15 @@ function buildPanel() {
       comfyVersionInfo.appendChild(line);
     };
     addLine("Local ComfyUI: ", fmt(data.local_version));
-    addLine("Modal: ", fmt(data.modal_version) + (data.modal_version && data.local_version
+    addLine("Modal deployed: ", fmt(data.modal_version) + (data.modal_version && data.local_version
       ? (data.modal_version === data.local_version ? "  \u2713 matches local" : "  (differs from local)") : ""));
+    if (data.pinned_version) {
+      addLine(
+        "Pinned in comfyapp.py: ",
+        "v" + data.pinned_version + (data.modal_version && data.pinned_version !== data.modal_version
+          ? "  (not deployed yet)" : ""),
+      );
+    }
     if (data.latest_version) addLine("Latest available: ", "v" + data.latest_version);
     if (data.recommended_version) {
       addLine("Recommended: ", "v" + data.recommended_version + (data.recommended_reason ? " \u2014 " + data.recommended_reason : ""));
@@ -1605,17 +1766,6 @@ function buildPanel() {
     comfyVersionSelect.disabled = true;
     comfyVersionStatus.style.color = "#f5a623";
     comfyVersionStatus.textContent = `Installing ComfyUI v${version} on Modal... image rebuild takes a few minutes.`;
-    _onDeployReady = (ok) => {
-      loadComfyVersions(false);
-      if (ok) {
-        comfyVersionStatus.style.color = "#7ed321";
-        comfyVersionStatus.textContent = `Done - Modal now runs ComfyUI v${version}.`;
-      } else {
-        comfyVersionStatus.style.color = "#e05050";
-        comfyVersionStatus.textContent = "Deploy failed - see the deploy log at the top.";
-        updateComfyVersionButtons(false);
-      }
-    };
     try {
       const resp = await api.fetchApi(`${MODAL_PREFIX}/comfyui/version`, {
         method: "POST",
@@ -1625,16 +1775,29 @@ function buildPanel() {
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || data.status === "error") throw new Error(data.message || `HTTP ${resp.status}`);
       if (data.already) {
-        _onDeployReady = null;
         comfyVersionStatus.style.color = "#7ed321";
         comfyVersionStatus.textContent = `Modal already runs ComfyUI v${version}.`;
+        comfyVersionSelect.disabled = false;
         updateComfyVersionButtons(false);
         return;
       }
+      _onDeployReady = (ok) => {
+        loadComfyVersions(false);
+        if (ok) {
+          comfyVersionStatus.style.color = "#7ed321";
+          comfyVersionStatus.textContent = `Done - Modal now runs ComfyUI v${version}.`;
+        } else {
+          comfyVersionStatus.style.color = "#e05050";
+          comfyVersionStatus.textContent = "Deploy failed - see the deploy log at the top.";
+          comfyVersionSelect.disabled = false;
+          updateComfyVersionButtons(false);
+        }
+      };
       showToast(`Installing ComfyUI v${version}...`, "success");
       startDeployPoll();
     } catch (e) {
       _onDeployReady = null;
+      comfyVersionSelect.disabled = false;
       comfyVersionStatus.style.color = "#e05050";
       comfyVersionStatus.textContent = "Error: " + e.message;
       updateComfyVersionButtons(false);
@@ -1692,6 +1855,8 @@ function buildPanel() {
     }
     localNotice.style.display = enabled ? "none" : "block";
     gpuSelect.disabled = !enabled;
+    scaledownInput.disabled = !enabled;
+    gpuRefreshBtn.disabled = !enabled;
     checkBtn.disabled = !enabled;
     redeployBtn.disabled = !enabled;
   }
@@ -1699,18 +1864,9 @@ function buildPanel() {
   updateModalSections(isCloudMode);
   window._comfyModalEnabled = isCloudMode;
 
-  // Sync GPU config on load
-  (async () => {
-    try {
-      await api.fetchApi(`${MODAL_PREFIX}/config`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ gpu: savedGpu }),
-      });
-    } catch {}
-  })();
-
   startDeployPoll();
+  loadConfig();
+  loadGpus(false);
   loadModels();
   loadSyncStatus();
   loadComfyVersions(false);

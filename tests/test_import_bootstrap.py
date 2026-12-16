@@ -54,6 +54,8 @@ def _load_init_module() -> ModuleType:
         "upload_model_to_volume",
         "upload_model_chunk",
         "clear_cache",
+        "get_scaledown_window",
+        "set_scaledown_window",
     ):
         setattr(modal_client, name, lambda *_args, **_kwargs: None)
     sys.modules["modal_client"] = modal_client

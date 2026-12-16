@@ -119,3 +119,24 @@ def test_strip_rewrites_only_existing_placeholder_names(tmp_path: Path) -> None:
     assert stripped["4"]["inputs"]["ckpt_name"] == "sdxl.safetensors"
     assert stripped["9"]["inputs"]["filename_prefix"] == "modal-run"
     assert workflow["4"]["inputs"]["ckpt_name"] == "modal-sdxl.safetensors"
+
+
+def test_nested_placeholders_are_created_synced_and_stripped(tmp_path: Path) -> None:
+    result = sync_placeholders(
+        tmp_path,
+        [{"folder": "loras", "path": "sdxl/detail.safetensors"}],
+    )
+    assert result.created == ("loras/sdxl/modal-detail.safetensors",)
+    assert local_reference(tmp_path, "loras", "sdxl/detail.safetensors") == "placeholder"
+
+    names = collect_placeholder_names(tmp_path)
+    assert "sdxl/modal-detail.safetensors" in names
+    stripped = strip_placeholder_prefixes(
+        {"1": {"class_type": "LoraLoader", "inputs": {"lora_name": "sdxl/modal-detail.safetensors"}}},
+        names,
+    )
+    assert stripped["1"]["inputs"]["lora_name"] == "sdxl/detail.safetensors"
+
+    result = sync_placeholders(tmp_path, [])
+    assert result.removed == ("loras/sdxl/modal-detail.safetensors",)
+    assert not (tmp_path / "loras" / "sdxl").exists()

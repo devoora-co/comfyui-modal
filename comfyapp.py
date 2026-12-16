@@ -20,7 +20,7 @@ if _NODE_DIR not in sys.path:
 # Bump this version whenever comfyapp.py (or a module it ships, like
 # workflow_inputs.py) changes. The custom node compares this against the last
 # deployed version and re-runs `modal deploy` only when the version changes.
-COMFYAPP_VERSION = "2.1.1"
+COMFYAPP_VERSION = "2.2.0"
 
 # ComfyUI core installed in the Modal image. The settings UI ("ComfyUI Version")
 # rewrites these two lines, bumps COMFYAPP_VERSION, and redeploys.
@@ -75,6 +75,23 @@ def _safe_volume_path(root: str, *parts: str) -> str:
     return target
 
 
+def _delete_model_file(folder: str, filename: str) -> dict:
+    import os
+
+    folder_parts = str(folder or "").replace("\\", "/").strip("/").split("/")
+    file_parts = str(filename or "").replace("\\", "/").split("/")
+    if not folder or any(p in ("", ".", "..") for p in folder_parts):
+        raise ValueError(f"Unsafe folder: {folder!r}")
+    if not filename or any(p in ("", ".", "..") for p in file_parts):
+        raise ValueError(f"Unsafe filename: {filename!r}")
+    target = _safe_volume_path(MODELS_PATH, *folder_parts, *file_parts)
+    if not os.path.isfile(target):
+        return {"status": "error", "message": "File not found"}
+    os.remove(target)
+    vol.commit()
+    return {"status": "ok", "deleted": f"{folder}/{filename}"}
+
+
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install(
@@ -120,7 +137,7 @@ custom_nodes_vol = modal.Volume.from_name(CUSTOM_NODES_VOLUME_NAME, create_if_mi
     memory=16384,
     timeout=3600,
     min_containers=0,
-    scaledown_window=2,
+    scaledown_window=10,
     volumes={MODELS_PATH: vol, CUSTOM_NODES_PATH: custom_nodes_vol},
 )
 @modal.web_server(COMFYUI_PORT, startup_timeout=300)
@@ -142,30 +159,49 @@ def download_model_to_volume(url: str, filename: str, save_path: str = "checkpoi
     import httpx
     from pathlib import Path
 
-    dest = Path(MODELS_PATH) / save_path / filename
+    safe_save = str(save_path or "").replace("\\", "/").strip("/")
+    if not safe_save or ".." in safe_save.split("/"):
+        raise ValueError(f"Unsafe save_path: {save_path!r}")
+    filename_parts = str(filename or "").replace("\\", "/").split("/")
+    if not filename or any(part in ("", ".", "..") for part in filename_parts):
+        raise ValueError(f"Unsafe filename: {filename!r}")
+    dest = Path(_safe_volume_path(MODELS_PATH, safe_save, *filename_parts))
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     if dest.exists():
-        return {"status": "ok", "skipped": True, "path": str(dest)}
+        if dest.stat().st_size > 0:
+            return {"status": "ok", "skipped": True, "path": str(dest)}
+        # A zero-byte file is a broken leftover; download it again.
+        dest.unlink()
 
     headers = {}
     if hf_token and "huggingface.co" in url:
         headers["Authorization"] = f"Bearer {hf_token}"
 
-    with httpx.stream("GET", url, headers=headers, follow_redirects=True, timeout=1800) as r:
-        r.raise_for_status()
-        total = int(r.headers.get("content-length", 0))
-        downloaded = 0
-        with open(dest, "wb") as f:
-            for chunk in r.iter_bytes(chunk_size=1048576):
-                f.write(chunk)
-                downloaded += len(chunk)
-                if total:
-                    pct = downloaded / total * 100
-                    sys.stdout.write(f"\r  {pct:.1f}%  ({downloaded // 1024**2} MB / {total // 1024**2} MB)")
-                    sys.stdout.flush()
-
-    vol.commit()
+    partial = Path(str(dest) + PARTIAL_SUFFIX)
+    try:
+        with httpx.stream("GET", url, headers=headers, follow_redirects=True, timeout=1800) as r:
+            r.raise_for_status()
+            total = int(r.headers.get("content-length", 0) or 0)
+            downloaded = 0
+            with open(partial, "wb") as f:
+                for chunk in r.iter_bytes(chunk_size=1048576):
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        pct = downloaded / total * 100
+                        sys.stdout.write(f"\r  {pct:.1f}%  ({downloaded // 1024**2} MB / {total // 1024**2} MB)")
+                        sys.stdout.flush()
+        if total and downloaded != total:
+            raise RuntimeError(f"Incomplete download: got {downloaded} of {total} bytes")
+        os.replace(partial, dest)
+        vol.commit()
+    except BaseException:
+        try:
+            partial.unlink()
+        except OSError:
+            pass
+        raise
     return {"status": "ok", "path": str(dest)}
 
 
@@ -177,12 +213,27 @@ def download_model_to_volume(url: str, filename: str, save_path: str = "checkpoi
     volumes={MODELS_PATH: vol},
 )
 def batch_download_models(items: list, hf_token: str = "") -> list:
-    results = list(
-        download_model_to_volume.starmap(
-            [(item["url"], item["filename"], item.get("save_path", "checkpoints"), hf_token) for item in items]
-        )
-    )
-    return results
+    args = [
+        (item["url"], item["filename"], item.get("save_path", "checkpoints"), hf_token)
+        for item in items
+    ]
+    results = list(download_model_to_volume.starmap(args, return_exceptions=True))
+    return [
+        {"status": "error", "message": str(r)} if isinstance(r, BaseException) else r
+        for r in results
+    ]
+
+
+@app.function(
+    image=util_image,
+    cpu=1,
+    memory=512,
+    timeout=60,
+    volumes={MODELS_PATH: vol},
+)
+def delete_model_from_volume(folder: str, filename: str) -> dict:
+    """Delete a model file on the volume without waking a GPU container."""
+    return _delete_model_file(folder, filename)
 
 
 @app.function(
@@ -339,12 +390,18 @@ def upload_model_to_volume(file_data: bytes, folder: str, filename: str) -> dict
     import os
     from pathlib import Path
 
-    dest = Path(MODELS_PATH) / folder / filename
+    folder_parts = str(folder or "").replace("\\", "/").strip("/").split("/")
+    file_parts = str(filename or "").replace("\\", "/").split("/")
+    if not folder or any(p in ("", ".", "..") for p in folder_parts):
+        raise ValueError(f"Unsafe folder: {folder!r}")
+    if not filename or any(p in ("", ".", "..") for p in file_parts):
+        raise ValueError(f"Unsafe filename: {filename!r}")
+    dest = Path(_safe_volume_path(MODELS_PATH, *folder_parts, *file_parts))
     dest.parent.mkdir(parents=True, exist_ok=True)
-
-    with open(dest, "wb") as f:
+    partial = Path(str(dest) + PARTIAL_SUFFIX)
+    with open(partial, "wb") as f:
         f.write(file_data)
-
+    os.replace(partial, dest)
     vol.commit()
     return {"status": "ok", "path": str(dest), "size": len(file_data)}
 
@@ -400,6 +457,7 @@ class _ComfyAPIMixin:
         import threading
 
         self._nodes_lock = threading.Lock()
+        self._run_lock = threading.Lock()
         self._loaded_nodes = {}
         self._attempted_nodes = {}
         self._node_install_errors = {}
@@ -490,12 +548,15 @@ class _ComfyAPIMixin:
                 if not _is_node_entry(name, src):
                     continue
                 dst = os.path.join(comfy_custom_nodes, name)
+                fingerprint = manifest.get(name, "")
                 if os.path.lexists(dst) and not os.path.islink(dst):
                     # The image already ships this node (e.g. ComfyUI-Manager); keep it.
+                    # Record the fingerprint so this does not trigger a restart every time.
+                    print(f"[comfyui-modal] WARNING: custom node '{name}' is shipped in the image and was not replaced")
+                    loaded[name] = fingerprint
                     continue
                 if not os.path.lexists(dst):
                     os.symlink(src, dst)
-                fingerprint = manifest.get(name, "")
                 loaded[name] = fingerprint
                 if name in previous and previous[name] == fingerprint:
                     if name in self._node_install_errors:
@@ -517,7 +578,7 @@ class _ComfyAPIMixin:
         try:
             result = subprocess.run(
                 [sys.executable, "-m", "pip", "install", "-r", req_file],
-                capture_output=True, text=True, timeout=600,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
             )
         except Exception as e:
             print(f"[comfyui-modal] WARNING: Failed to install requirements for {name}: {e}")
@@ -590,7 +651,9 @@ class _ComfyAPIMixin:
                 return
             try:
                 vol.reload()
-                return
+                if not missing():
+                    return
+                print("[comfyui-modal] Models still missing after volume reload; restarting ComfyUI")
             except Exception as e:
                 # reload() refuses while ComfyUI holds model files open.
                 print(f"[comfyui-modal] Models volume reload needs a ComfyUI restart: {e}")
@@ -640,7 +703,15 @@ class _ComfyAPIMixin:
         input_images: dict = None,
         required_nodes: dict = None,
         required_models: list = None,
+        extra_data: dict = None,
     ) -> dict:
+        lock = getattr(self, "_run_lock", None)
+        if lock is None:
+            return self._run_prompt_locked(workflow, input_images, required_nodes, required_models, extra_data)
+        with lock:
+            return self._run_prompt_locked(workflow, input_images, required_nodes, required_models, extra_data)
+
+    def _run_prompt_locked(self, workflow, input_images, required_nodes, required_models, extra_data=None):
         import urllib.request
         import urllib.error
         from pathlib import Path
@@ -657,7 +728,9 @@ class _ComfyAPIMixin:
             )
 
         client_id = str(uuid.uuid4())
-        payload = json.dumps({"prompt": workflow, "client_id": client_id}).encode()
+        request_extra = dict(extra_data or {})
+        request_extra["client_id"] = client_id
+        payload = json.dumps({"prompt": workflow, "client_id": client_id, "extra_data": request_extra}).encode()
 
         req = urllib.request.Request(
             f"http://127.0.0.1:{COMFYUI_API_PORT}/prompt",
@@ -673,6 +746,8 @@ class _ComfyAPIMixin:
             try:
                 error_body = e.read().decode("utf-8", errors="replace")
                 error_data = json.loads(error_body)
+                if not isinstance(error_data, dict):
+                    raise RuntimeError(f"ComfyUI rejected the prompt (HTTP {e.code}): {error_body[:500]}") from e
                 # Extract meaningful error info from ComfyUI's response
                 node_errors = error_data.get("node_errors", {})
                 if node_errors:
@@ -705,15 +780,34 @@ class _ComfyAPIMixin:
             ) as r:
                 history = json.loads(r.read())
             if prompt_id in history:
-                outputs = history[prompt_id].get("outputs", {})
+                entry = history[prompt_id]
+                status = entry.get("status") or {}
+                if status and (status.get("status_str") == "error" or not status.get("completed", True)):
+                    raise RuntimeError(self._history_error_text(entry) or f"Prompt {prompt_id} failed")
+                outputs = entry.get("outputs", {})
                 return self._collect_outputs(outputs)
             time.sleep(delay)
             elapsed += delay
             delay = min(delay * 1.5, 5.0)
         raise TimeoutError(f"Prompt {prompt_id} timed out")
 
+    def _history_error_text(self, entry: dict) -> str:
+        status = entry.get("status") or {}
+        for message in status.get("messages") or []:
+            if not isinstance(message, (list, tuple)) or len(message) < 2:
+                continue
+            event, data = message[0], message[1]
+            if event == "execution_error" and isinstance(data, dict):
+                node_type = data.get("node_type") or data.get("node_id") or "node"
+                detail = data.get("exception_message") or data.get("exception_type") or "execution failed"
+                return f"{node_type}: {detail}"
+            if event == "execution_interrupted":
+                return "Execution interrupted"
+        return "Remote ComfyUI execution failed"
+
     def _collect_outputs(self, outputs: dict) -> dict:
         import urllib.request
+        import urllib.parse
         import base64
 
         images = []
@@ -723,10 +817,12 @@ class _ComfyAPIMixin:
             for img in node_output.get("images", []):
                 animated = node_output.get("animated", (False,))
                 is_animated = animated[0] if animated else False
-                url = (
-                    f"http://127.0.0.1:{COMFYUI_API_PORT}/view"
-                    f"?filename={img['filename']}&subfolder={img.get('subfolder','')}&type={img.get('type','output')}"
-                )
+                query = urllib.parse.urlencode({
+                    "filename": img.get("filename", ""),
+                    "subfolder": img.get("subfolder", ""),
+                    "type": img.get("type", "output"),
+                })
+                url = f"http://127.0.0.1:{COMFYUI_API_PORT}/view?{query}"
                 with urllib.request.urlopen(url) as r:
                     data = base64.b64encode(r.read()).decode()
                 entry = {"filename": img["filename"], "data": data, "node_id": node_id}
@@ -736,10 +832,12 @@ class _ComfyAPIMixin:
                     images.append(entry)
 
             for vid in node_output.get("gifs", []):
-                url = (
-                    f"http://127.0.0.1:{COMFYUI_API_PORT}/view"
-                    f"?filename={vid['filename']}&subfolder={vid.get('subfolder','')}&type={vid.get('type','output')}"
-                )
+                query = urllib.parse.urlencode({
+                    "filename": vid.get("filename", ""),
+                    "subfolder": vid.get("subfolder", ""),
+                    "type": vid.get("type", "output"),
+                })
+                url = f"http://127.0.0.1:{COMFYUI_API_PORT}/view?{query}"
                 with urllib.request.urlopen(url) as r:
                     data = base64.b64encode(r.read()).decode()
                 videos.append({"filename": vid["filename"], "data": data, "node_id": node_id})
@@ -752,15 +850,7 @@ class _ComfyAPIMixin:
 
     @modal.method()
     def delete_model(self, folder: str, filename: str):
-        import os
-        safe_folder = os.path.basename(folder)
-        safe_file = os.path.basename(filename)
-        target = os.path.join(MODELS_PATH, safe_folder, safe_file)
-        if not os.path.isfile(target):
-            return {"status": "error", "message": "File not found"}
-        os.remove(target)
-        vol.commit()
-        return {"status": "ok", "deleted": f"{safe_folder}/{safe_file}"}
+        return _delete_model_file(folder, filename)
 
 
 @app.cls(
@@ -769,8 +859,8 @@ class _ComfyAPIMixin:
     memory=16384,
     timeout=3600,
     min_containers=0,
-    # Keep containers warm for 60s to avoid cold-start costs during iterative workflows
-    scaledown_window=60,
+    # Default idle shutdown; the plugin can override this per call.
+    scaledown_window=10,
     volumes={MODELS_PATH: vol, CUSTOM_NODES_PATH: custom_nodes_vol},
     enable_memory_snapshot=True,
     experimental_options={"enable_gpu_snapshot": True},
@@ -786,8 +876,8 @@ class ComfyAPI(_ComfyAPIMixin):
     memory=32768,
     timeout=3600,
     min_containers=0,
-    # Keep containers warm for 60s to avoid cold-start costs during iterative workflows
-    scaledown_window=60,
+    # Default idle shutdown; the plugin can override this per call.
+    scaledown_window=10,
     volumes={MODELS_PATH: vol, CUSTOM_NODES_PATH: custom_nodes_vol},
     enable_memory_snapshot=True,
     experimental_options={"enable_gpu_snapshot": True},
@@ -803,8 +893,8 @@ class ComfyAPI_A100(_ComfyAPIMixin):
     memory=8192,
     timeout=3600,
     min_containers=0,
-    # Keep containers warm for 60s to avoid cold-start costs during iterative workflows
-    scaledown_window=60,
+    # Default idle shutdown; the plugin can override this per call.
+    scaledown_window=10,
     volumes={MODELS_PATH: vol, CUSTOM_NODES_PATH: custom_nodes_vol},
     enable_memory_snapshot=True,
     experimental_options={"enable_gpu_snapshot": True},

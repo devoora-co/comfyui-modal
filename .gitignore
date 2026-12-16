@@ -6,3 +6,5 @@ __pycache__/
 .hf_token
 .custom_nodes.json
 .deploy_log
+.modal_config.json
+.deployed_pin.json

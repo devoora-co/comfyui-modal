@@ -105,9 +105,14 @@ def remote_model_keys(model_files: Iterable[Mapping[str, object]]) -> frozenset[
 
 
 def find_remote_key(remote_keys: Iterable[str], value: str) -> str | None:
-    """The remote ``folder/path`` key that is ``value`` inside some model folder."""
-    suffix = "/" + _normalize(value)
-    matches = sorted(key for key in remote_keys if key.endswith(suffix))
+    """The remote ``folder/path`` key whose path inside a model folder is ``value``."""
+    wanted = _normalize(value)
+    matches = []
+    for key in remote_keys:
+        folder, sep, path = key.partition("/")
+        if sep and _normalize(path) == wanted:
+            matches.append(key)
+    matches.sort()
     return matches[0] if matches else None
 
 
@@ -253,20 +258,34 @@ def extract_model_urls(ui_workflow: object) -> dict[str, dict[str, str]]:
     return found
 
 
+def _safe_folder_name(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip().replace("\\", "/")
+    if not text or "/" in text or text in (".", "..") or "\0" in text:
+        return None
+    return text
+
+
 def missing_model_downloads(
     missing: Iterable[ModelReference],
     urls: Mapping[str, Mapping[str, str]],
 ) -> list[dict[str, str]]:
     """Batch-install items for the missing models that have a known URL."""
-    downloads: dict[str, dict[str, str]] = {}
+    downloads: dict[tuple[str, str], dict[str, str]] = {}
     for reference in missing:
-        name = Path(_normalize(reference.value)).name
-        hint = urls.get(reference.value) or urls.get(name)
-        if not hint or not hint.get("directory"):
+        relative = _normalize(reference.value)
+        filename = relative
+        basename = Path(relative).name
+        hint = urls.get(reference.value) or urls.get(basename)
+        if not hint or not hint.get("url"):
+            continue
+        folder = _safe_folder_name(hint.get("directory"))
+        if not folder:
             continue
         downloads.setdefault(
-            name,
-            {"url": hint["url"], "filename": name, "save_path": hint["directory"]},
+            (folder, filename),
+            {"url": hint["url"], "filename": filename, "save_path": folder},
         )
     return list(downloads.values())
 

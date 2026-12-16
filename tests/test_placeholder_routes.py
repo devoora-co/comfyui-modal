@@ -17,6 +17,7 @@ _CLIENT_FUNCTIONS = (
     "batch_download_models", "delete_model", "set_gpu", "get_gpu",
     "sync_custom_nodes", "get_sync_status", "upload_model_to_volume",
     "upload_model_chunk", "clear_cache",
+    "get_scaledown_window", "set_scaledown_window",
 )
 
 
@@ -139,7 +140,10 @@ def test_models_route_syncs_placeholders_and_reports_local_state(
     # Every panel section is present; checkpoint-family files are grouped and keep their real folder.
     assert set(resp.data) == {
         "checkpoints", "loras", "vae", "controlnet", "upscale_models",
-        "embeddings", "clip", "text_encoders", "_placeholders",
+        "embeddings", "clip", "text_encoders", "model_patches", "clip_vision",
+        "style_models", "vae_approx", "hypernetworks", "gligen", "photomaker",
+        "latent_upscale_models", "audio_encoders", "frame_interpolation",
+        "_placeholders",
     }
     assert [(f["folder"], f["name"]) for f in resp.data["checkpoints"]] == [
         ("checkpoints", "a.safetensors"),

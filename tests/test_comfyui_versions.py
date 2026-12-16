@@ -108,3 +108,52 @@ def test_set_pinned_version_rejects_invalid_without_writing(tmp_path: pathlib.Pa
         normalize_version("latest; rm -rf /")
 
     assert path.read_text() == _comfyapp_text()
+
+
+def test_fetch_available_tags_follows_pagination() -> None:
+    from comfyui_versions import fetch_available_tags
+
+    pages = {
+        1: [{"name": f"v1.0.{i}", "commit": {"sha": "a" * 40}} for i in range(100)],
+        2: [{"name": "v0.9.0", "commit": {"sha": "b" * 40}}],
+    }
+    seen = []
+
+    def fake_fetch(url):
+        seen.append(url)
+        page = int(url.rsplit("page=", 1)[1])
+        return pages.get(page, [])
+
+    tags = fetch_available_tags(fetch=fake_fetch)
+
+    assert len(seen) == 2
+    assert tags[0]["version"] == "1.0.99"
+    assert tags[-1]["version"] == "0.9.0"
+
+
+def test_resolve_commit_uses_tag_ref_and_follows_annotated_tags() -> None:
+    entry = {"version": "1.2.3", "tag": "v1.2.3", "commit": COMMIT_A}
+    seen = []
+
+    def fake_fetch(url):
+        seen.append(url)
+        if "/git/ref/tags/" in url:
+            return {"object": {"sha": COMMIT_B, "type": "tag"}}
+        return {"object": {"sha": COMMIT_C, "type": "commit"}}
+
+    assert resolve_commit(entry, fetch=fake_fetch) == COMMIT_C
+    assert seen == [
+        "https://api.github.com/repos/Comfy-Org/ComfyUI/git/ref/tags/v1.2.3",
+        "https://api.github.com/repos/Comfy-Org/ComfyUI/git/tags/" + COMMIT_B,
+    ]
+
+
+def test_set_pinned_version_preserves_crlf(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "comfyapp.py"
+    path.write_bytes(_comfyapp_text().replace("\n", "\r\n").encode("utf-8"))
+
+    set_pinned_version(path, "0.48.1", COMMIT_B)
+
+    raw = path.read_bytes()
+    assert b"\r\n" in raw
+    assert b"\n" not in raw.replace(b"\r\n", b"")

@@ -10,7 +10,7 @@ No need to manage servers or pay for idle time. Modal spins up a GPU container o
 
 ## Features
 
-- 🚀 **On-demand GPU** — A10G, A100, or T4. Pay only for what you use.
+- 🚀 **On-demand GPU** — Pick any Modal GPU with live prices from modal.com/pricing. Pay only for what you use.
 - ☁️ **Cloud model storage** — Models live in a Modal Volume, not on your local disk.
 - 🔄 **Auto-deploy** — ComfyUI deploys the Modal app automatically on startup when the app version changes.
 - 🔌 **One-click connect** — Enter your Modal token directly in the ComfyUI sidebar. No terminal needed.
@@ -112,7 +112,7 @@ The Modal app deploys automatically in the background. The sidebar shows deploy 
 
 1. Open the **Modal GPU** sidebar tab (cloud icon)
 2. Make sure the **Modal ON** toggle is enabled
-3. Select your GPU (A10G recommended)
+3. Select your GPU from the live Modal GPU list (the idle shutdown time defaults to 10 seconds and is configurable)
 4. Queue a generation as normal — it runs on Modal
 
 ### Managing models
@@ -144,17 +144,15 @@ Upload progress is shown in the banner at the top of the sidebar. If the Modal s
 
 **Sync Custom Nodes** now uploads only the nodes that changed and removes from Modal the nodes you deleted locally. This plugin itself and `.hf_token` / `.env` files are never sent to Modal.
 
-### GPU options
+### GPU options and idle shutdown
 
-| GPU | VRAM | Best for |
-|-----|------|----------|
-| **A10G** | 24 GB | SDXL, Flux, most workflows (default) |
-| **A100** | 40 GB | Large models, video, multi-LoRA stacks |
-| **T4** | 16 GB | Budget option — slower, cheapest |
+The GPU dropdown is filled from **modal.com/pricing** with real Modal GPU names and hourly/per-second prices (T4, L4, A10, L40S, A100-40GB, A100-80GB, RTX-PRO-6000, H100, H200, B200, B300). The list is refreshed when the sidebar opens or when you click **↺** next to the GPU selector.
+
+**Sleep after** controls how many seconds an idle GPU container stays warm before shutting down (2–3600 seconds, default **10**). Shorter values save money; longer values reduce cold-start time.
 
 ### Local mode
 
-Toggle **Modal ON → Local** in the sidebar to bypass Modal and run generations on your local ComfyUI directly. Toggle back to resume cloud routing.
+Toggle **Modal ON → Local** in the sidebar to bypass Modal and run generations on your local ComfyUI directly. Toggle back to resume cloud routing. The choice is saved in the browser and is applied before the modal settings panel is opened, so it survives restarts.
 
 ---
 
@@ -252,16 +250,12 @@ Already patched. The **Check** button now verifies deploy state instantly (no co
 
 ---
 
-#### Container shuts down immediately after generation
+#### Container shuts down after generation
 
 **Expected behavior**
-`scaledown_window=2` is intentional — the container shuts down 2 seconds after the last request to minimize cost. The next generation will cold-start again (1–3 min).
+The plugin sends the configured **Sleep after** value (default **10 seconds**) when calling Modal, so the GPU container shuts down shortly after the last request to minimize cost. The next generation cold-starts again (1–3 min).
 
-If you want the container to stay warm longer, edit `comfyapp.py`:
-```python
-scaledown_window=120,  # stay alive 2 minutes after last request
-```
-Then click **↑ Deploy** to redeploy.
+Change **Sleep after** in the sidebar GPU section (2–3600 seconds); no redeploy is needed.
 
 ---
 
@@ -339,7 +333,7 @@ ComfyUI (local)
         └── Manages model downloads to Modal Volume
 ```
 
-The `comfyapp.py` file defines the Modal app — three independent GPU classes (`ComfyAPI` / `ComfyAPI_A100` / `ComfyAPI_T4`), each running a full ComfyUI server inside a Modal container.
+The `comfyapp.py` file defines the Modal app and a GPU class (`ComfyAPI`) that runs a full ComfyUI server inside a Modal container. The local client overrides the GPU type and idle shutdown window per call via Modal's `with_options`.
 
 ---
 

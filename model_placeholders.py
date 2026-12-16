@@ -2,15 +2,15 @@
 
 ComfyUI only lists model files it can see on local disk, so a model that lives
 only on the Modal volume never shows up in node dropdowns. For each such model
-we create an empty ``modal-<filename>`` file in the matching local ``models/``
-folder. Before a workflow is sent to Modal, the ``modal-`` prefix is stripped
-again so the remote ComfyUI loads the real file.
+we create an empty ``modal-<basename>`` file in the matching local ``models/``
+folder (preserving subfolders). Before a workflow is sent to Modal, the
+``modal-`` prefix is stripped again so the remote ComfyUI loads the real file.
 
 Safety rules:
 - Only zero-byte ``modal-*`` files are ever treated as placeholders, so a real
   model file is never deleted or overwritten.
-- Folder and file names coming from the remote listing must be a single plain
-  path component; anything else is ignored.
+- Folder and file names coming from the remote listing must be relative plain
+  paths without ``..``; anything else is ignored.
 
 This module runs only inside the local ComfyUI process and is not shipped to
 the Modal images.
@@ -18,9 +18,10 @@ the Modal images.
 from __future__ import annotations
 
 import copy
+import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Final
 
 PLACEHOLDER_PREFIX: Final[str] = "modal-"
@@ -37,7 +38,9 @@ class PlaceholderSyncResult:
 
 
 def placeholder_name(filename: str) -> str:
-    return f"{PLACEHOLDER_PREFIX}{filename}"
+    path = PurePosixPath(filename.replace("\\", "/"))
+    name = f"{PLACEHOLDER_PREFIX}{path.name}"
+    return str(path.parent / name) if str(path.parent) != "." else name
 
 
 def is_placeholder(path: Path) -> bool:
@@ -51,6 +54,30 @@ def is_placeholder(path: Path) -> bool:
         return False
 
 
+def _relative_parts(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, str) or not value or "\0" in value or "\\" in value:
+        return None
+    text = value
+    if text.startswith("/"):
+        return None
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return tuple(parts)
+
+
+def _placeholder_path(models_root: Path, folder: str, filename: str) -> tuple[Path, Path] | None:
+    if not _is_plain_name(folder):
+        return None
+    file_parts = _relative_parts(filename)
+    if not file_parts:
+        return None
+    local_dir = models_root / folder
+    real_path = local_dir.joinpath(*file_parts)
+    dest = real_path.parent / f"{PLACEHOLDER_PREFIX}{real_path.name}"
+    return real_path, dest
+
+
 def local_reference(models_root: Path, folder: str, filename: str) -> str | None:
     """Return how a remote model is visible locally.
 
@@ -58,12 +85,13 @@ def local_reference(models_root: Path, folder: str, filename: str) -> str | None
     ``"placeholder"``: a ``modal-`` placeholder exists.
     ``None``: ComfyUI cannot see the model locally.
     """
-    if not (_is_plain_name(folder) and _is_plain_name(filename)):
+    paths = _placeholder_path(models_root, folder, filename)
+    if paths is None:
         return None
-    local_dir = models_root / folder
-    if _is_real_file(local_dir / filename):
+    real_path, dest = paths
+    if _is_real_file(real_path):
         return "file"
-    if is_placeholder(local_dir / placeholder_name(filename)):
+    if is_placeholder(dest):
         return "placeholder"
     return None
 
@@ -75,28 +103,39 @@ def create_placeholder(models_root: Path, folder: str, filename: str) -> Path | 
     when no placeholder is needed (a real local copy exists) or allowed
     (invalid name, or a non-empty file already uses the placeholder name).
     """
-    if not (_is_plain_name(folder) and _is_plain_name(filename)):
+    paths = _placeholder_path(models_root, folder, filename)
+    if paths is None:
         return None
-    local_dir = models_root / folder
-    if _is_real_file(local_dir / filename):
+    real_path, dest = paths
+    if _is_real_file(real_path):
         return None
-    dest = local_dir / placeholder_name(filename)
     if dest.exists():
         return dest if is_placeholder(dest) else None
-    local_dir.mkdir(parents=True, exist_ok=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
     dest.touch()
     return dest
 
 
 def remove_placeholder(models_root: Path, folder: str, filename: str) -> bool:
     """Remove the placeholder for a model. Never removes non-empty files."""
-    if not (_is_plain_name(folder) and _is_plain_name(filename)):
+    paths = _placeholder_path(models_root, folder, filename)
+    if paths is None:
         return False
-    dest = models_root / folder / placeholder_name(filename)
+    _, dest = paths
     if not is_placeholder(dest):
         return False
     dest.unlink()
     return True
+
+
+def _iter_placeholders(local_dir: Path):
+    for current, dirnames, filenames in os.walk(local_dir):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        current_path = Path(current)
+        for filename in sorted(filenames):
+            path = current_path / filename
+            if is_placeholder(path):
+                yield path
 
 
 def sync_placeholders(
@@ -106,27 +145,32 @@ def sync_placeholders(
 ) -> PlaceholderSyncResult:
     """Make local placeholders match a listing of remote models.
 
-    ``remote_models`` items need ``folder`` and ``name`` keys. Missing
-    placeholders are created. Stale ones (no longer on the remote, or now
-    shadowed by a real local copy) are removed, but only inside ``folders``.
-    Pass ``folders`` when the listing covers only some folders; ``None`` means
-    the listing is complete and every local folder is checked.
+    ``remote_models`` items need ``folder`` and either ``name`` or ``path``
+    keys (relative to the folder). Missing placeholders are created. Stale ones
+    (no longer on the remote, or now shadowed by a real local copy) are removed,
+    but only inside ``folders``. Pass ``folders`` when the listing covers only
+    some folders; ``None`` means the listing is complete and every local folder
+    is checked.
     """
     expected: set[tuple[str, str]] = set()
     for item in remote_models:
         folder = item.get("folder")
-        name = item.get("name")
-        if isinstance(folder, str) and isinstance(name, str):
-            if _is_plain_name(folder) and _is_plain_name(name):
-                expected.add((folder, name))
+        raw_name = item.get("name", item.get("path"))
+        if isinstance(folder, str) and _is_plain_name(folder):
+            parts = _relative_parts(raw_name)
+            if parts:
+                expected.add((folder, "/".join(parts)))
 
     created: list[str] = []
-    for folder, name in sorted(expected):
-        dest = models_root / folder / placeholder_name(name)
+    for folder, rel_name in sorted(expected):
+        paths = _placeholder_path(models_root, folder, rel_name)
+        if paths is None:
+            continue
+        _, dest = paths
         if dest.exists():
             continue
-        if create_placeholder(models_root, folder, name) is not None:
-            created.append(f"{folder}/{dest.name}")
+        if create_placeholder(models_root, folder, rel_name) is not None:
+            created.append(f"{folder}/{dest.relative_to(models_root / folder).as_posix()}")
 
     if folders is None:
         scope = [p.name for p in _subdirectories(models_root)]
@@ -138,28 +182,46 @@ def sync_placeholders(
         local_dir = models_root / folder
         if not local_dir.is_dir():
             continue
-        for path in sorted(local_dir.iterdir()):
-            if not is_placeholder(path):
-                continue
-            real_name = path.name[len(PLACEHOLDER_PREFIX):]
-            shadowed = _is_real_file(local_dir / real_name)
-            if (folder, real_name) not in expected or shadowed:
+        for path in sorted(_iter_placeholders(local_dir)):
+            relative = path.relative_to(local_dir).as_posix()
+            parent = PurePosixPath(relative).parent
+            real_rel = str(parent / path.name[len(PLACEHOLDER_PREFIX):]) if str(parent) != "." else path.name[len(PLACEHOLDER_PREFIX):]
+            real_path = local_dir / real_rel
+            shadowed = _is_real_file(real_path)
+            if (folder, real_rel) not in expected or shadowed:
                 path.unlink()
-                removed.append(f"{folder}/{path.name}")
+                removed.append(f"{folder}/{relative}")
+                # Prune empty subdirectories left behind.
+                parent_dir = path.parent
+                while parent_dir != local_dir:
+                    try:
+                        parent_dir.rmdir()
+                    except OSError:
+                        break
+                    parent_dir = parent_dir.parent
 
     return PlaceholderSyncResult(created=tuple(created), removed=tuple(removed))
 
 
 def collect_placeholder_names(models_root: Path) -> frozenset[str]:
-    """Names of all placeholder files directly inside ``models_root/<folder>/``."""
+    """Relative paths of all placeholder files inside model folders."""
     names: set[str] = set()
     for local_dir in _subdirectories(models_root):
         try:
-            entries = list(local_dir.iterdir())
+            for path in _iter_placeholders(local_dir):
+                names.add(path.relative_to(local_dir).as_posix())
         except OSError:
             continue
-        names.update(path.name for path in entries if is_placeholder(path))
     return frozenset(names)
+
+
+def _strip_placeholder_path(value: str) -> str:
+    path = PurePosixPath(value)
+    base = path.name
+    if not base.startswith(PLACEHOLDER_PREFIX):
+        return value
+    stripped = base[len(PLACEHOLDER_PREFIX):]
+    return str(path.parent / stripped) if str(path.parent) != "." else stripped
 
 
 def strip_placeholder_prefixes(
@@ -168,11 +230,12 @@ def strip_placeholder_prefixes(
 ) -> dict[str, object]:
     """Return a copy of an API-format workflow with placeholder names replaced.
 
-    Only input values that exactly match an existing placeholder file name are
-    rewritten, so unrelated strings that happen to start with ``modal-`` (for
-    example a SaveImage ``filename_prefix``) are left alone.
+    Only input values that exactly match an existing placeholder path (relative
+    to its model folder) are rewritten, so unrelated strings that happen to
+    start with ``modal-`` (for example a SaveImage ``filename_prefix``) are
+    left alone.
     """
-    names = frozenset(placeholder_names)
+    names = frozenset(str(n).replace("\\", "/") for n in placeholder_names)
     prepared = copy.deepcopy(workflow)
     if not names:
         return prepared
@@ -183,8 +246,8 @@ def strip_placeholder_prefixes(
         if not isinstance(inputs, dict):
             continue
         for key, value in inputs.items():
-            if isinstance(value, str) and value in names:
-                inputs[key] = value[len(PLACEHOLDER_PREFIX):]
+            if isinstance(value, str) and value.replace("\\", "/") in names:
+                inputs[key] = _strip_placeholder_path(value)
     return prepared
 
 
